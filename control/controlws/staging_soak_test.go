@@ -524,6 +524,20 @@ func TestLiveStagingDualPeerSoak(t *testing.T) {
 	}
 	t.Logf("Live Cloudflare DerpRegionDO(901) 3x bidirectional Disco+WG relay succeeded (avg round-trip %v)", totalRTT/3)
 
+	// Also send 36 consecutive WG frames across live Cloudflare DerpRegionDO(901)
+	// to prove on live Cloudflare edge that the 32-frame queue stall bug is fixed!
+	for i := 1; i <= 36; i++ {
+		payload := []byte(fmt.Sprintf("soak-wg-burst-%02d", i))
+		if err := derpA.Send(nodePrivB.Public(), payload); err != nil {
+			t.Fatalf("derpA.Send burst %d: %v", i, err)
+		}
+	}
+	for i := 1; i <= 36; i++ {
+		want := []byte(fmt.Sprintf("soak-wg-burst-%02d", i))
+		recvMatch("PeerB", readB, nodePrivA.Public(), want)
+	}
+	t.Logf("Live Cloudflare DerpRegionDO(901) 36/36 consecutive WG burst delivered (proves >32 fix live)")
+
 	// 6. Zero-wake keepalive soak window (13 seconds -> >= 3 pings per WS).
 	time.Sleep(13 * time.Second)
 	if pongsA.Load() < 2 || pongsB.Load() < 2 || derpPongs.Load() < 2 {

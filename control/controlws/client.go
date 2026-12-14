@@ -84,7 +84,8 @@ func (c *EdgeClient) MintDerpAdmissionToken(ctx context.Context, nodeKeyHex stri
 	if err != nil {
 		return "", err
 	}
-	sigHex := SignChallengeProof(c.MachinePriv, ch, c.ParsedCert)
+	purpose := fmt.Sprintf("derp-token:%d:%s", regionID, nodeKeyHex)
+	sigHex := SignChallengeProof(c.MachinePriv, ch, c.ParsedCert, purpose)
 	payload := map[string]any{
 		"device_cert":    c.DeviceCert,
 		"challenge":      ch,

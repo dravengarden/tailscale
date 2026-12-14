@@ -379,7 +379,7 @@ func (c *ControlClient) runOneSession() error {
 	if err != nil {
 		return fmt.Errorf("fetch challenge: %w", err)
 	}
-	sigHex := SignChallengeProof(c.cfg.Edge.MachinePriv, ch, c.cfg.Edge.ParsedCert)
+	sigHex := SignChallengeProof(c.cfg.Edge.MachinePriv, ch, c.cfg.Edge.ParsedCert, "control-ws")
 	certBytes, err := json.Marshal(c.cfg.Edge.DeviceCert)
 	if err != nil {
 		return err
@@ -572,6 +572,25 @@ func (c *ControlClient) handleServerMessage(data []byte) {
 		if changed {
 			c.rebuildAndPublish(proj)
 		}
+	case "device_cert":
+		if msg.Envelope == nil {
+			return
+		}
+		if VerifyEnvelope(msg.Envelope, DomainDeviceCert, c.cfg.Verifier.authorityPub) != nil {
+			c.logf("controlws: rejected renewed device_cert with invalid signature")
+			return
+		}
+		var renewed DeviceCert
+		if decodeStrictJSON(msg.Envelope.Payload, &renewed) != nil {
+			return
+		}
+		if renewed.StableID != c.cfg.Edge.ParsedCert.StableID || renewed.Generation != c.cfg.Edge.ParsedCert.Generation {
+			return
+		}
+		c.mu.Lock()
+		c.cfg.Edge.DeviceCert = msg.Envelope
+		c.cfg.Edge.ParsedCert = &renewed
+		c.mu.Unlock()
 	case "runtime_update":
 		proj := c.cfg.Verifier.ActiveProjection()
 		if proj == nil || msg.Runtime == nil {

@@ -131,13 +131,24 @@ func (cv *ClientVerifier) VerifyPeerRuntime(
 	}
 
 	cv.mu.Lock()
-	prevSeq := cv.monotonic.PeerKeySeqs[dev.StableID]
-	if cert.KeySeq < prevSeq {
-		cv.mu.Unlock()
-		return nil, ErrInvalidEphemeralCert
+	peerKey := fmt.Sprintf("%s#%d", dev.StableID, dev.Generation)
+	if prev, ok := cv.monotonic.PeerKeySeqs[peerKey]; ok {
+		if cert.KeySeq < prev.KeySeq {
+			cv.mu.Unlock()
+			return nil, ErrInvalidEphemeralCert
+		}
+		if cert.KeySeq == prev.KeySeq && (cert.NodeKeyHex != prev.NodeKeyHex || cert.DiscoKeyHex != prev.DiscoKeyHex) {
+			cv.mu.Unlock()
+			return nil, ErrInvalidEphemeralCert
+		}
 	}
-	if cert.KeySeq > prevSeq {
-		cv.monotonic.PeerKeySeqs[dev.StableID] = cert.KeySeq
+	rec := PeerKeyRecord{
+		KeySeq:      cert.KeySeq,
+		NodeKeyHex:  cert.NodeKeyHex,
+		DiscoKeyHex: cert.DiscoKeyHex,
+	}
+	if prev, ok := cv.monotonic.PeerKeySeqs[peerKey]; !ok || prev != rec {
+		cv.monotonic.PeerKeySeqs[peerKey] = rec
 		if cv.storePath != "" {
 			if err := persistFileAtomic0600(cv.storePath, cv.monotonic); err != nil {
 				cv.mu.Unlock()

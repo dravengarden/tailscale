@@ -38,14 +38,21 @@ const (
 	LkgFailClosed    LkgStatus = "fail_closed"
 )
 
+// PeerKeyRecord binds accepted ephemeral WireGuard/Disco keys to a monotonic key_seq.
+type PeerKeyRecord struct {
+	KeySeq      uint64 `json:"key_seq"`
+	NodeKeyHex  string `json:"node_key_hex"`
+	DiscoKeyHex string `json:"disco_key_hex"`
+}
+
 // MonotonicStore is persisted independently of the LKG cache (mode 0600) so
 // deleting the LKG file cannot permit rollback to an older policy revision.
 type MonotonicStore struct {
-	TrustEpoch            uint64            `json:"trust_epoch"`
-	PolicyRevision        uint64            `json:"policy_revision"`
-	LastVerifiedServerMs  uint64            `json:"last_verified_server_ts_ms"`
-	ActiveRecoveryKeyID   string            `json:"active_recovery_key_id,omitempty"`
-	PeerKeySeqs           map[string]uint64 `json:"peer_key_seqs,omitempty"`
+	TrustEpoch           uint64                   `json:"trust_epoch"`
+	PolicyRevision       uint64                   `json:"policy_revision"`
+	LastVerifiedServerMs uint64                   `json:"last_verified_server_ts_ms"`
+	ActiveRecoveryKeyID  string                   `json:"active_recovery_key_id,omitempty"`
+	PeerKeySeqs          map[string]PeerKeyRecord `json:"peer_key_seqs,omitempty"`
 }
 
 // VerifyEnvelope checks a domain-separated Ed25519 SignedEnvelope matching
@@ -102,9 +109,13 @@ func SignEnvelope(payload any, domainPrefix, signerKeyID string, priv ed25519.Pr
 	}, nil
 }
 
-// SignChallengeProof signs the Edge challenge proof matching `verify_control_edge_auth`.
-func SignChallengeProof(machinePriv ed25519.PrivateKey, ch *ChallengeToken, cert *DeviceCert) string {
-	proof := fmt.Sprintf("%s|%s|%s|%d|%d",
+// SignChallengeProof signs the operation-bound Edge challenge proof matching
+// `tailnet_control_core::verify_control_edge_auth` byte-for-byte.
+// `purpose` is `"control-ws"` for ControlPlaneDO upgrades or
+// `"derp-token:<region_id>:<node_key_hex>"` for stateless Edge DERP token minting.
+func SignChallengeProof(machinePriv ed25519.PrivateKey, ch *ChallengeToken, cert *DeviceCert, purpose string) string {
+	proof := fmt.Sprintf("%s|%s|%s|%s|%d|%d",
+		purpose,
 		ch.Body.NonceHex,
 		ch.Body.HostOrigin,
 		cert.StableID,
@@ -143,7 +154,7 @@ func NewClientVerifier(offlineRootPub, authorityPub ed25519.PublicKey, storePath
 		offlineRootPub: offlineRootPub,
 		authorityPub:   authorityPub,
 		storePath:      storePath,
-		monotonic:      MonotonicStore{PeerKeySeqs: make(map[string]uint64)},
+		monotonic:      MonotonicStore{PeerKeySeqs: make(map[string]PeerKeyRecord)},
 	}
 	if storePath != "" {
 		if data, err := os.ReadFile(storePath); err == nil {
@@ -152,7 +163,7 @@ func NewClientVerifier(offlineRootPub, authorityPub ed25519.PublicKey, storePath
 				return nil, fmt.Errorf("corrupt monotonic store: %w", err)
 			}
 			if loaded.PeerKeySeqs == nil {
-				loaded.PeerKeySeqs = make(map[string]uint64)
+				loaded.PeerKeySeqs = make(map[string]PeerKeyRecord)
 			}
 			cv.monotonic = loaded
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -217,6 +228,11 @@ func (cv *ClientVerifier) VerifyAndCommitProjection(
 		return nil, ErrWallClockRollback
 	}
 
+	isNewerFreshness := cv.active == nil ||
+		p.TrustEpoch > cv.active.TrustEpoch ||
+		(p.TrustEpoch == cv.active.TrustEpoch && p.PolicyRevision > cv.active.PolicyRevision) ||
+		(p.IssuedAtMs > cv.active.IssuedAtMs && p.NotAfterMs > cv.active.NotAfterMs)
+
 	cv.monotonic.TrustEpoch = p.TrustEpoch
 	cv.monotonic.PolicyRevision = p.PolicyRevision
 	if p.IssuedAtMs > cv.monotonic.LastVerifiedServerMs {
@@ -234,18 +250,21 @@ func (cv *ClientVerifier) VerifyAndCommitProjection(
 		}
 	}
 
-	baseMs := wallNowMs
-	if p.IssuedAtMs > baseMs {
-		baseMs = p.IssuedAtMs
+	if isNewerFreshness {
+		baseMs := wallNowMs
+		if p.IssuedAtMs > baseMs {
+			baseMs = p.IssuedAtMs
+		}
+		if p.NotAfterMs > baseMs {
+			cv.acceptedLeaseMs = p.NotAfterMs - baseMs
+		} else {
+			cv.acceptedLeaseMs = 0
+		}
+		cv.acceptedAt = monoNow
+		cp := p
+		cv.active = &cp
 	}
-	if p.NotAfterMs > baseMs {
-		cv.acceptedLeaseMs = p.NotAfterMs - baseMs
-	} else {
-		cv.acceptedLeaseMs = 0
-	}
-	cv.acceptedAt = monoNow
-	cp := p
-	cv.active = &cp
+	cp := *cv.active
 	return &cp, nil
 }
 
