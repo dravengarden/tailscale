@@ -113,6 +113,20 @@ func (t *TelemetryRecorder) RecordWSKeepalivePong(regionID int) {
 	t.wsKeepalivePongs.Add(1)
 }
 
+func (t *TelemetryRecorder) RecordControlProjection(trustEpoch, policyRevision uint64, peerCount int) {
+	t.emitJSONL("control_projection_verified", map[string]any{
+		"trust_epoch":     trustEpoch,
+		"policy_revision": policyRevision,
+		"peer_count":      peerCount,
+	})
+}
+
+func (t *TelemetryRecorder) RecordControlRevoked(stableID string) {
+	t.emitJSONL("control_revoked_4003", map[string]any{
+		"stable_id": stableID,
+	})
+}
+
 func (t *TelemetryRecorder) RecordWatchdogRollback(rec *RollbackReceipt) {
 	t.watchdogRollbacks.Add(1)
 	t.emitJSONL("watchdog_rollback", map[string]any{

@@ -554,6 +554,9 @@ func (c *ControlClient) handleServerMessage(data []byte) {
 			c.logf("controlws: rejected projection: %v", err)
 			return
 		}
+		if c.cfg.Telemetry != nil {
+			c.cfg.Telemetry.RecordControlProjection(proj.TrustEpoch, proj.PolicyRevision, len(proj.Devices))
+		}
 		c.pruneAndRebuildLocked(proj)
 	case "runtime_snapshot":
 		proj := c.cfg.Verifier.ActiveProjection()
@@ -687,6 +690,9 @@ func (c *ControlClient) handleRevoked() {
 	c.mu.Unlock()
 
 	c.emitFailClosedStatus(ErrControlRevoked)
+	if c.cfg.Telemetry != nil {
+		c.cfg.Telemetry.RecordControlRevoked(c.cfg.Edge.ParsedCert.StableID)
+	}
 	if c.cfg.OnRevoked != nil {
 		c.cfg.OnRevoked()
 	}
