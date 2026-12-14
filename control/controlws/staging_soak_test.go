@@ -437,7 +437,7 @@ func TestLiveStagingDualPeerSoak(t *testing.T) {
 	startDerpReader := func(name string, dc *derphttp.Client) *derpReader {
 		dr := &derpReader{
 			readyCh: make(chan struct{}),
-			pktCh:   make(chan derp.ReceivedPacket, 16),
+			pktCh:   make(chan derp.ReceivedPacket, 64),
 			errCh:   make(chan error, 1),
 		}
 		go func() {
