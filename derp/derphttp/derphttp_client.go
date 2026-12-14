@@ -395,7 +395,44 @@ func (c *Client) connect(ctx context.Context, caller string) (client *derp.Clien
 
 	var node *tailcfg.DERPNode // nil when using c.url to dial
 	var idealNodeInRegion bool
+	sbRegionID, sbWSURL, useStormbirdWS := resolveStormbirdWebSocket(reg, c.url, c.urlString)
 	switch {
+	case useStormbirdWS:
+		c.logf("%s: connecting stormbird websocket to %v (region %d)", caller, sbWSURL, sbRegionID)
+		policyURL, err := url.Parse(sbWSURL)
+		if err != nil {
+			return nil, 0, err
+		}
+		if err := checkURLDialPolicy(policyURL); err != nil {
+			return nil, 0, err
+		}
+		conn, err := dialStormbirdWebsocket(ctx, sbRegionID, sbWSURL)
+		if err != nil {
+			c.logf("%s: stormbird websocket to %v error: %v", caller, sbWSURL, err)
+			return nil, 0, err
+		}
+		brw := bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn))
+		derpClient, err := derp.NewClient(c.privateKey, conn, brw, c.logf,
+			derp.MeshKey(c.MeshKey),
+			derp.CanAckPings(c.canAckPings),
+			derp.IsProber(c.IsProber),
+			derp.AppName(c.AppName),
+		)
+		if err != nil {
+			go conn.Close()
+			return nil, 0, err
+		}
+		if c.preferred {
+			if err := derpClient.NotePreferred(true); err != nil {
+				go conn.Close()
+				return nil, 0, err
+			}
+		}
+		c.serverPubKey = derpClient.ServerPublicKey()
+		c.client = derpClient
+		c.netConn = conn
+		c.connGen++
+		return c.client, c.connGen, nil
 	case canWebsockets && useWebsockets():
 		var urlStr string
 		if c.url != nil {

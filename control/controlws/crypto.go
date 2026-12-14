@@ -1,0 +1,309 @@
+// Copyright (c) Stormbird Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+package controlws
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+const (
+	MaxClockSkewMs      uint64 = 5 * 60 * 1000
+	MaxDegradedGraceMs  uint64 = 6 * 60 * 60 * 1000
+)
+
+var (
+	ErrInvalidSignature  = errors.New("controlws: invalid signature")
+	ErrRollbackRejected  = errors.New("controlws: projection rollback rejected")
+	ErrStaleOrClockSkew  = errors.New("controlws: projection stale or outside clock skew")
+	ErrWallClockRollback = errors.New("controlws: wall clock regressed behind persisted floor")
+	ErrUnknownField      = errors.New("controlws: strict JSON schema violation")
+)
+
+type LkgStatus string
+
+const (
+	LkgActive        LkgStatus = "active"
+	LkgDegradedGrace LkgStatus = "degraded_grace"
+	LkgFailClosed    LkgStatus = "fail_closed"
+)
+
+// MonotonicStore is persisted independently of the LKG cache (mode 0600) so
+// deleting the LKG file cannot permit rollback to an older policy revision.
+type MonotonicStore struct {
+	TrustEpoch            uint64            `json:"trust_epoch"`
+	PolicyRevision        uint64            `json:"policy_revision"`
+	LastVerifiedServerMs  uint64            `json:"last_verified_server_ts_ms"`
+	ActiveRecoveryKeyID   string            `json:"active_recovery_key_id,omitempty"`
+	PeerKeySeqs           map[string]uint64 `json:"peer_key_seqs,omitempty"`
+}
+
+// VerifyEnvelope checks a domain-separated Ed25519 SignedEnvelope matching
+// `tailnet_crypto::SignedEnvelope::verify` byte-for-byte:
+//
+//	message = domain_prefix || u32_be(len(signer_key_id)) || signer_key_id || compact_json(payload)
+func VerifyEnvelope(env *SignedEnvelope, domainPrefix string, pub ed25519.PublicKey) error {
+	if env == nil || len(pub) != ed25519.PublicKeySize {
+		return ErrInvalidSignature
+	}
+	sig, err := hex.DecodeString(env.SignatureHex)
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return ErrInvalidSignature
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, env.Payload); err != nil {
+		return ErrInvalidSignature
+	}
+	msg := make([]byte, 0, len(domainPrefix)+4+len(env.SignerKeyID)+compact.Len())
+	msg = append(msg, domainPrefix...)
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(env.SignerKeyID)))
+	msg = append(msg, lenBuf[:]...)
+	msg = append(msg, env.SignerKeyID...)
+	msg = append(msg, compact.Bytes()...)
+	if !ed25519.Verify(pub, msg, sig) {
+		return ErrInvalidSignature
+	}
+	return nil
+}
+
+// SignEnvelope creates a domain-separated Ed25519 SignedEnvelope compatible with Rust `tailnet-crypto`.
+func SignEnvelope(payload any, domainPrefix, signerKeyID string, priv ed25519.PrivateKey) (*SignedEnvelope, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, raw); err != nil {
+		return nil, err
+	}
+	msg := make([]byte, 0, len(domainPrefix)+4+len(signerKeyID)+compact.Len())
+	msg = append(msg, domainPrefix...)
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(signerKeyID)))
+	msg = append(msg, lenBuf[:]...)
+	msg = append(msg, signerKeyID...)
+	msg = append(msg, compact.Bytes()...)
+	sig := ed25519.Sign(priv, msg)
+	return &SignedEnvelope{
+		Payload:      json.RawMessage(compact.Bytes()),
+		SignerKeyID:  signerKeyID,
+		SignatureHex: hex.EncodeToString(sig),
+	}, nil
+}
+
+// SignChallengeProof signs the Edge challenge proof matching `verify_control_edge_auth`.
+func SignChallengeProof(machinePriv ed25519.PrivateKey, ch *ChallengeToken, cert *DeviceCert) string {
+	proof := fmt.Sprintf("%s|%s|%s|%d|%d",
+		ch.Body.NonceHex,
+		ch.Body.HostOrigin,
+		cert.StableID,
+		cert.Generation,
+		cert.AuthEpoch,
+	)
+	msg := make([]byte, 0, len(DomainChallenge)+len(proof))
+	msg = append(msg, DomainChallenge...)
+	msg = append(msg, proof...)
+	return hex.EncodeToString(ed25519.Sign(machinePriv, msg))
+}
+
+func decodeStrictJSON(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return fmt.Errorf("%w: %v", ErrUnknownField, err)
+	}
+	return nil
+}
+
+// ClientVerifier mirrors `tailnet_control_core::ClientVerifier` in Go.
+type ClientVerifier struct {
+	mu              sync.Mutex
+	offlineRootPub  ed25519.PublicKey
+	authorityPub    ed25519.PublicKey
+	storePath       string
+	monotonic       MonotonicStore
+	active          *SecurityProjection
+	acceptedAt      time.Time
+	acceptedLeaseMs uint64
+}
+
+func NewClientVerifier(offlineRootPub, authorityPub ed25519.PublicKey, storePath string) (*ClientVerifier, error) {
+	cv := &ClientVerifier{
+		offlineRootPub: offlineRootPub,
+		authorityPub:   authorityPub,
+		storePath:      storePath,
+		monotonic:      MonotonicStore{PeerKeySeqs: make(map[string]uint64)},
+	}
+	if storePath != "" {
+		if data, err := os.ReadFile(storePath); err == nil {
+			var loaded MonotonicStore
+			if err := decodeStrictJSON(data, &loaded); err != nil {
+				return nil, fmt.Errorf("corrupt monotonic store: %w", err)
+			}
+			if loaded.PeerKeySeqs == nil {
+				loaded.PeerKeySeqs = make(map[string]uint64)
+			}
+			cv.monotonic = loaded
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+	return cv, nil
+}
+
+func (cv *ClientVerifier) VerifyAndCommitProjection(
+	env *SignedEnvelope,
+	recoveryDelegation *SignedEnvelope,
+	wallNowMs uint64,
+	monoNow time.Time,
+) (*SecurityProjection, error) {
+	cv.mu.Lock()
+	defer cv.mu.Unlock()
+
+	var p SecurityProjection
+	if err := decodeStrictJSON(env.Payload, &p); err != nil {
+		return nil, err
+	}
+	if p.Version != 1 || p.NotAfterMs <= p.IssuedAtMs {
+		return nil, ErrStaleOrClockSkew
+	}
+
+	verifiedByAuthority := VerifyEnvelope(env, DomainProjection, cv.authorityPub) == nil
+	verifiedByRecovery := false
+	if !verifiedByAuthority && recoveryDelegation != nil {
+		if VerifyEnvelope(recoveryDelegation, DomainRecoveryDelegation, cv.offlineRootPub) == nil {
+			var del RecoveryDelegation
+			if decodeStrictJSON(recoveryDelegation.Payload, &del) == nil {
+				epochAllowed := del.TrustEpoch > cv.monotonic.TrustEpoch ||
+					(del.TrustEpoch == cv.monotonic.TrustEpoch &&
+						cv.monotonic.ActiveRecoveryKeyID == del.RecoverySignerKeyID &&
+						p.PolicyRevision > cv.monotonic.PolicyRevision)
+				if del.Version == 1 &&
+					del.TrustEpoch == p.TrustEpoch &&
+					del.RecoverySignerKeyID == env.SignerKeyID &&
+					epochAllowed &&
+					wallNowMs+MaxClockSkewMs >= del.IssuedAtMs &&
+					wallNowMs < del.ExpiresAtMs {
+					if rkBytes, err := hex.DecodeString(del.RecoveryVerifyingKeyHex); err == nil && len(rkBytes) == ed25519.PublicKeySize {
+						verifiedByRecovery = VerifyEnvelope(env, DomainProjection, ed25519.PublicKey(rkBytes)) == nil
+					}
+				}
+			}
+		}
+	}
+	if !verifiedByAuthority && !verifiedByRecovery {
+		return nil, ErrInvalidSignature
+	}
+
+	if p.TrustEpoch < cv.monotonic.TrustEpoch ||
+		(p.TrustEpoch == cv.monotonic.TrustEpoch && p.PolicyRevision < cv.monotonic.PolicyRevision) {
+		return nil, ErrRollbackRejected
+	}
+	if wallNowMs+MaxClockSkewMs < p.IssuedAtMs || wallNowMs > p.NotAfterMs+MaxClockSkewMs {
+		return nil, ErrStaleOrClockSkew
+	}
+	if wallNowMs+MaxClockSkewMs < cv.monotonic.LastVerifiedServerMs {
+		return nil, ErrWallClockRollback
+	}
+
+	cv.monotonic.TrustEpoch = p.TrustEpoch
+	cv.monotonic.PolicyRevision = p.PolicyRevision
+	if p.IssuedAtMs > cv.monotonic.LastVerifiedServerMs {
+		cv.monotonic.LastVerifiedServerMs = p.IssuedAtMs
+	}
+	if verifiedByRecovery {
+		cv.monotonic.ActiveRecoveryKeyID = env.SignerKeyID
+	} else {
+		cv.monotonic.ActiveRecoveryKeyID = ""
+	}
+
+	if cv.storePath != "" {
+		if err := persistFileAtomic0600(cv.storePath, cv.monotonic); err != nil {
+			return nil, err
+		}
+	}
+
+	baseMs := wallNowMs
+	if p.IssuedAtMs > baseMs {
+		baseMs = p.IssuedAtMs
+	}
+	if p.NotAfterMs > baseMs {
+		cv.acceptedLeaseMs = p.NotAfterMs - baseMs
+	} else {
+		cv.acceptedLeaseMs = 0
+	}
+	cv.acceptedAt = monoNow
+	cp := p
+	cv.active = &cp
+	return &cp, nil
+}
+
+func (cv *ClientVerifier) LkgStatus(wallNowMs uint64, monoNow time.Time) LkgStatus {
+	cv.mu.Lock()
+	defer cv.mu.Unlock()
+
+	if cv.active == nil {
+		return LkgFailClosed
+	}
+	if wallNowMs+MaxClockSkewMs < cv.monotonic.LastVerifiedServerMs {
+		return LkgFailClosed
+	}
+	var wallExpiredBy uint64
+	if wallNowMs > cv.active.NotAfterMs+MaxClockSkewMs {
+		wallExpiredBy = wallNowMs - (cv.active.NotAfterMs + MaxClockSkewMs)
+	}
+	var monoExpiredBy uint64
+	if !cv.acceptedAt.IsZero() && monoNow.After(cv.acceptedAt) {
+		elapsedMs := uint64(monoNow.Sub(cv.acceptedAt).Milliseconds())
+		if elapsedMs > cv.acceptedLeaseMs+MaxClockSkewMs {
+			monoExpiredBy = elapsedMs - (cv.acceptedLeaseMs + MaxClockSkewMs)
+		}
+	}
+	expiredBy := wallExpiredBy
+	if monoExpiredBy > expiredBy {
+		expiredBy = monoExpiredBy
+	}
+	if expiredBy == 0 {
+		return LkgActive
+	}
+	if expiredBy <= MaxDegradedGraceMs {
+		return LkgDegradedGrace
+	}
+	return LkgFailClosed
+}
+
+func (cv *ClientVerifier) ActiveProjection() *SecurityProjection {
+	cv.mu.Lock()
+	defer cv.mu.Unlock()
+	if cv.active == nil {
+		return nil
+	}
+	cp := *cv.active
+	return &cp
+}
+
+func persistFileAtomic0600(path string, v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
