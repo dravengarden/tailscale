@@ -292,6 +292,11 @@ type Server struct {
 	// If that is also empty, the Tailscale default is used.
 	ControlURL string
 
+	// ControlClientGetter, if non-nil, overrides the controlclient factory
+	// on the embedded LocalBackend (used by opt-in Stormbird Cloudflare Tailnet
+	// controlws mode). When nil, legacy Headscale/Tailscale control is unchanged.
+	ControlClientGetter func(controlclient.Options) (controlclient.Client, error)
+
 	// RunWebClient, if true, runs a client for managing this node over
 	// its Tailscale interface on port 5252.
 	RunWebClient bool
@@ -959,6 +964,9 @@ func (s *Server) start() (reterr error) {
 	lb.SetTCPHandlerForFunnelFlow(s.getTCPHandlerForFunnelFlow)
 	lb.SetVarRoot(s.rootPath)
 	lb.SetHTTPTestClient(s.HTTPClient)
+	if s.ControlClientGetter != nil {
+		lb.SetControlClientGetter(s.ControlClientGetter)
+	}
 	if s.PeerDNSQueryHandler != nil {
 		lb.SetPeerDNSQueryHandler(s.PeerDNSQueryHandler)
 	}

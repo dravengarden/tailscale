@@ -2978,6 +2978,17 @@ func (b *LocalBackend) SetHTTPTestClient(c *http.Client) {
 	b.httpTestClient = c
 }
 
+// SetControlClientGetter optionally overrides controlclient.New before Start
+// (used by opt-in Stormbird Cloudflare Tailnet controlws mode). When nil,
+// standard Headscale/Tailscale controlclient.New is used unchanged.
+func (b *LocalBackend) SetControlClientGetter(fn func(controlclient.Options) (controlclient.Client, error)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if fn != nil {
+		b.ccGen = fn
+	}
+}
+
 func (b *LocalBackend) getNewControlClientFuncLocked() clientGen {
 	if b.ccGen == nil {
 		// Initialize it rather than just returning the
