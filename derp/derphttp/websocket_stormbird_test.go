@@ -147,3 +147,52 @@ func TestStormbirdWebSocketKeepaliveAuthAnd4029Shed(t *testing.T) {
 		t.Fatalf("HookQuotaShed4029 recorded region %d, want 901", got)
 	}
 }
+
+func TestStormbirdWebSocketKeepaliveTimeout(t *testing.T) {
+	origInterval := WebSocketKeepaliveInterval.Swap(int64(25 * time.Millisecond))
+	origTimeout := WebSocketKeepaliveTimeout.Swap(int64(90 * time.Millisecond))
+	t.Cleanup(func() {
+		WebSocketKeepaliveInterval.Store(origInterval)
+		WebSocketKeepaliveTimeout.Store(origTimeout)
+	})
+
+	// Server accepts WS and silently ignores pings (simulating half-open drop).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"derp"}})
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		for {
+			if _, _, err := c.Read(r.Context()); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/derp/901/ws"
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	conn, err := dialStormbirdWebsocket(ctx, 901, wsURL)
+	if err != nil {
+		t.Fatalf("dialStormbirdWebsocket: %v", err)
+	}
+	defer conn.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 32)
+		_, err := conn.Read(buf)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatalf("expected read error when keepalive pong times out")
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("derpWSConn.Read hung despite keepalive timeout")
+	}
+}

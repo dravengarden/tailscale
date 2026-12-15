@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -53,6 +54,7 @@ type MonotonicStore struct {
 	LastVerifiedServerMs uint64                   `json:"last_verified_server_ts_ms"`
 	ActiveRecoveryKeyID  string                   `json:"active_recovery_key_id,omitempty"`
 	PeerKeySeqs          map[string]PeerKeyRecord `json:"peer_key_seqs,omitempty"`
+	SelfKeySeqs          map[string]uint64        `json:"self_key_seqs,omitempty"`
 }
 
 // VerifyEnvelope checks a domain-separated Ed25519 SignedEnvelope matching
@@ -154,7 +156,10 @@ func NewClientVerifier(offlineRootPub, authorityPub ed25519.PublicKey, storePath
 		offlineRootPub: offlineRootPub,
 		authorityPub:   authorityPub,
 		storePath:      storePath,
-		monotonic:      MonotonicStore{PeerKeySeqs: make(map[string]PeerKeyRecord)},
+		monotonic: MonotonicStore{
+			PeerKeySeqs: make(map[string]PeerKeyRecord),
+			SelfKeySeqs: make(map[string]uint64),
+		},
 	}
 	if storePath != "" {
 		if data, err := os.ReadFile(storePath); err == nil {
@@ -164,6 +169,9 @@ func NewClientVerifier(offlineRootPub, authorityPub ed25519.PublicKey, storePath
 			}
 			if loaded.PeerKeySeqs == nil {
 				loaded.PeerKeySeqs = make(map[string]PeerKeyRecord)
+			}
+			if loaded.SelfKeySeqs == nil {
+				loaded.SelfKeySeqs = make(map[string]uint64)
 			}
 			cv.monotonic = loaded
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -312,17 +320,91 @@ func (cv *ClientVerifier) ActiveProjection() *SecurityProjection {
 	return &cp
 }
 
+// NextSelfKeySeq allocates and durably persists the next strictly monotonic
+// EphemeralKeyCert key_seq for (stableID, generation) so process restarts
+// never regress key_seq and get rejected by ControlPlaneDO or peers.
+func (cv *ClientVerifier) NextSelfKeySeq(stableID string, generation uint64) (uint64, error) {
+	cv.mu.Lock()
+	defer cv.mu.Unlock()
+
+	if cv.monotonic.SelfKeySeqs == nil {
+		cv.monotonic.SelfKeySeqs = make(map[string]uint64)
+	}
+	key := fmt.Sprintf("%s#%d", stableID, generation)
+	prev := cv.monotonic.SelfKeySeqs[key]
+	next := prev + 1
+	cv.monotonic.SelfKeySeqs[key] = next
+	if cv.storePath != "" {
+		if err := persistFileAtomic0600(cv.storePath, cv.monotonic); err != nil {
+			if prev == 0 {
+				delete(cv.monotonic.SelfKeySeqs, key)
+			} else {
+				cv.monotonic.SelfKeySeqs[key] = prev
+			}
+			return 0, err
+		}
+	}
+	return next, nil
+}
+
 func persistFileAtomic0600(path string, v any) error {
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, ".stormbird-atomic-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("open parent dir for fsync: %w", err)
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil && !isDirSyncUnsupported(syncErr) {
+		return fmt.Errorf("fsync parent dir: %w", syncErr)
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return nil
+}
+
+func isDirSyncUnsupported(err error) bool {
+	return errors.Is(err, syscall.EINVAL) ||
+		errors.Is(err, syscall.ENOTSUP) ||
+		errors.Is(err, syscall.EOPNOTSUPP) ||
+		errors.Is(err, syscall.EBADF) ||
+		errors.Is(err, syscall.EROFS)
 }

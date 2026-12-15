@@ -30,6 +30,10 @@ const WSCloseQuotaShed websocket.StatusCode = 4029
 // keepalives (ctx.setWebSocketAutoResponse("ping", "pong")).
 const DefaultWSKeepaliveInterval = 45 * time.Second
 
+// DefaultWSKeepaliveTimeout closes half-open CF DERP WebSockets if no TEXT
+// "pong" or binary frame arrives within 90 s.
+const DefaultWSKeepaliveTimeout = 90 * time.Second
+
 // HookWebSocketRegionPolicy allows opt-in per-region WebSocket DERP routing
 // without affecting legacy TCP+TLS DERP regions. When nil or returning false,
 // standard TCP+TLS DERP transport is used unchanged.
@@ -51,12 +55,18 @@ var HookWebSocketKeepalivePong feature.Hook[func(regionID int)]
 // DERP WebSockets (overridable in tests).
 var WebSocketKeepaliveInterval atomic.Int64
 
+// WebSocketKeepaliveTimeout controls the silence timeout on Stormbird CF DERP
+// WebSockets before closing a half-open connection (overridable in tests).
+var WebSocketKeepaliveTimeout atomic.Int64
+
 func init() {
 	WebSocketKeepaliveInterval.Store(int64(DefaultWSKeepaliveInterval))
+	WebSocketKeepaliveTimeout.Store(int64(DefaultWSKeepaliveTimeout))
 }
 
 func resolveStormbirdWebSocket(reg *tailcfg.DERPRegion, explicitURL *url.URL, urlString func(*tailcfg.DERPNode) string) (regionID int, wsURL string, useWS bool) {
-	if !HookWebSocketRegionPolicy.IsSet() {
+	policyFn, ok := HookWebSocketRegionPolicy.GetOk()
+	if !ok || policyFn == nil {
 		return 0, "", false
 	}
 	var node *tailcfg.DERPNode
@@ -71,7 +81,7 @@ func resolveStormbirdWebSocket(reg *tailcfg.DERPRegion, explicitURL *url.URL, ur
 	if explicitURL != nil {
 		defaultURL = explicitURL.String()
 	}
-	wsURL, enabled := HookWebSocketRegionPolicy.Get()(regionID, node, defaultURL)
+	wsURL, enabled := policyFn(regionID, node, defaultURL)
 	if !enabled {
 		return 0, "", false
 	}
@@ -83,8 +93,8 @@ func resolveStormbirdWebSocket(reg *tailcfg.DERPRegion, explicitURL *url.URL, ur
 
 func stormbirdWebsocketOptions(ctx context.Context, regionID int, wsURL string) (*websocket.DialOptions, error) {
 	options := &websocket.DialOptions{Subprotocols: []string{"derp"}}
-	if HookWebSocketAuthHeaders.IsSet() {
-		hdr, err := HookWebSocketAuthHeaders.Get()(ctx, regionID, wsURL)
+	if hdrFn, ok := HookWebSocketAuthHeaders.GetOk(); ok && hdrFn != nil {
+		hdr, err := hdrFn(ctx, regionID, wsURL)
 		if err != nil {
 			return nil, fmt.Errorf("websocket auth headers: %w", err)
 		}
@@ -130,7 +140,8 @@ func dialStormbirdWebsocket(ctx context.Context, regionID int, wsURL string) (ne
 	// DERP frames can reach 64 KiB + 37-byte header; allow bounded 128 KiB WS messages.
 	c.SetReadLimit(128 * 1024)
 	interval := time.Duration(WebSocketKeepaliveInterval.Load())
-	return newDerpWSConn(c, regionID, wsURL, interval), nil
+	timeout := time.Duration(WebSocketKeepaliveTimeout.Load())
+	return newDerpWSConn(c, regionID, wsURL, interval, timeout), nil
 }
 
 // derpWSConn adapts a *websocket.Conn to net.Conn for Tailscale DERP framing while:
@@ -155,6 +166,7 @@ type derpWSConn struct {
 
 	readDeadline  atomic.Int64 // unix nanos; 0 = none
 	writeDeadline atomic.Int64 // unix nanos; 0 = none
+	pongCh        chan struct{}
 	shedNotified  atomic.Bool
 	closed        atomic.Bool
 }
@@ -164,7 +176,7 @@ type wsNetAddr string
 func (a wsNetAddr) Network() string { return "websocket" }
 func (a wsNetAddr) String() string  { return string(a) }
 
-func newDerpWSConn(c *websocket.Conn, regionID int, remote string, keepalive time.Duration) *derpWSConn {
+func newDerpWSConn(c *websocket.Conn, regionID int, remote string, keepalive, timeout time.Duration) *derpWSConn {
 	ctx, cancel := context.WithCancel(context.Background())
 	nc := &derpWSConn{
 		c:        c,
@@ -172,9 +184,13 @@ func newDerpWSConn(c *websocket.Conn, regionID int, remote string, keepalive tim
 		remote:   wsNetAddr(remote),
 		ctx:      ctx,
 		cancel:   cancel,
+		pongCh:   make(chan struct{}, 1),
 	}
 	if keepalive > 0 {
 		go nc.keepaliveLoop(keepalive)
+		if timeout > 0 {
+			go nc.livenessLoop(timeout)
+		}
 	}
 	return nc
 }
@@ -200,13 +216,38 @@ func (nc *derpWSConn) keepaliveLoop(interval time.Duration) {
 	}
 }
 
+// livenessLoop enforces an exact monotonic TEXT "pong" deadline independently
+// of writeMu so a stalled binary Write can never prevent closing a half-open
+// connection.
+func (nc *derpWSConn) livenessLoop(timeout time.Duration) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-nc.ctx.Done():
+			return
+		case <-nc.pongCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(timeout)
+		case <-timer.C:
+			_ = nc.Close()
+			return
+		}
+	}
+}
+
 func (nc *derpWSConn) maybeNotifyQuotaShed(err error) {
 	if err == nil {
 		return
 	}
 	if websocket.CloseStatus(err) == WSCloseQuotaShed && nc.shedNotified.CompareAndSwap(false, true) {
-		if HookQuotaShed4029.IsSet() {
-			HookQuotaShed4029.Get()(nc.regionID)
+		if fn, ok := HookQuotaShed4029.GetOk(); ok && fn != nil {
+			fn(nc.regionID)
 		}
 	}
 }
@@ -245,8 +286,14 @@ func (nc *derpWSConn) Read(p []byte) (int, error) {
 				n, _ := io.ReadFull(io.LimitReader(r, int64(len(buf))), buf[:])
 				_, _ = io.Copy(io.Discard, io.LimitReader(r, 1024))
 				cancel()
-				if string(buf[:n]) == "pong" && HookWebSocketKeepalivePong.IsSet() {
-					HookWebSocketKeepalivePong.Get()(nc.regionID)
+				if string(buf[:n]) == "pong" {
+					select {
+					case nc.pongCh <- struct{}{}:
+					default:
+					}
+					if fn, ok := HookWebSocketKeepalivePong.GetOk(); ok && fn != nil {
+						fn(nc.regionID)
+					}
 				}
 				continue
 			}

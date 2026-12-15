@@ -13,8 +13,15 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
+
+type edgeCredHolder struct {
+	mu         sync.RWMutex
+	deviceCert *SignedEnvelope
+	parsedCert *DeviceCert
+}
 
 // EdgeClient talks to the stateless Cloudflare Worker edge endpoints
 // (`/v1/edge/challenge`, `/v1/edge/derp-token`, `/derp/latency-check`)
@@ -25,6 +32,61 @@ type EdgeClient struct {
 	DeviceCert  *SignedEnvelope
 	ParsedCert  *DeviceCert
 	MachinePriv ed25519.PrivateKey
+
+	credMu sync.RWMutex
+	shared *edgeCredHolder
+}
+
+func (c *EdgeClient) ensureHolder() *edgeCredHolder {
+	c.credMu.Lock()
+	defer c.credMu.Unlock()
+	if c.shared == nil {
+		c.shared = &edgeCredHolder{
+			deviceCert: c.DeviceCert,
+			parsedCert: c.ParsedCert,
+		}
+	}
+	return c.shared
+}
+
+// Credentials returns the active DeviceCert envelope and parsed payload safely.
+func (c *EdgeClient) Credentials() (*SignedEnvelope, *DeviceCert) {
+	h := c.ensureHolder()
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.deviceCert, h.parsedCert
+}
+
+// UpdateDeviceCert atomically replaces the active DeviceCert after signature
+// and monotonicity verification, visible to this EdgeClient and all Clones.
+func (c *EdgeClient) UpdateDeviceCert(env *SignedEnvelope, parsed *DeviceCert) {
+	h := c.ensureHolder()
+	h.mu.Lock()
+	h.deviceCert = env
+	h.parsedCert = parsed
+	h.mu.Unlock()
+}
+
+// Clone returns a fresh EdgeClient sharing the same synchronized credential
+// holder (so DeviceCert renewals propagate across reconnects and DERP token
+// providers) while optionally overriding HTTPClient.
+func (c *EdgeClient) Clone(httpClient *http.Client) *EdgeClient {
+	h := c.ensureHolder()
+	hc := c.HTTPClient
+	if httpClient != nil {
+		hc = httpClient
+	}
+	h.mu.RLock()
+	env, parsed := h.deviceCert, h.parsedCert
+	h.mu.RUnlock()
+	return &EdgeClient{
+		BaseURL:     c.BaseURL,
+		HTTPClient:  hc,
+		DeviceCert:  env,
+		ParsedCert:  parsed,
+		MachinePriv: c.MachinePriv,
+		shared:      h,
+	}
 }
 
 func (c *EdgeClient) httpClient() *http.Client {
@@ -84,10 +146,11 @@ func (c *EdgeClient) MintDerpAdmissionToken(ctx context.Context, nodeKeyHex stri
 	if err != nil {
 		return "", err
 	}
+	deviceCert, parsedCert := c.Credentials()
 	purpose := fmt.Sprintf("derp-token:%d:%s", regionID, nodeKeyHex)
-	sigHex := SignChallengeProof(c.MachinePriv, ch, c.ParsedCert, purpose)
+	sigHex := SignChallengeProof(c.MachinePriv, ch, parsedCert, purpose)
 	payload := map[string]any{
-		"device_cert":    c.DeviceCert,
+		"device_cert":    deviceCert,
 		"challenge":      ch,
 		"client_sig_hex": sigHex,
 		"node_key_hex":   nodeKeyHex,

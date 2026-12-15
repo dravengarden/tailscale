@@ -46,13 +46,15 @@ type NodeRuntime struct {
 // VerifiedPeerRuntime holds cryptographically verified runtime WireGuard/Disco
 // keys and endpoints for a peer derived from its AuthoritativeDevice.MachineKeyHex.
 type VerifiedPeerRuntime struct {
-	StableID   string
-	NodeKey    key.NodePublic
-	DiscoKey   key.DiscoPublic
-	KeySeq     uint64
-	HomeDERP   int
-	Endpoints  []netip.AddrPort
-	LastSeenMs uint64
+	StableID      string
+	Generation    uint64
+	MachineKeyHex string
+	NodeKey       key.NodePublic
+	DiscoKey      key.DiscoPublic
+	KeySeq        uint64
+	HomeDERP      int
+	Endpoints     []netip.AddrPort
+	LastSeenMs    uint64
 }
 
 // SignEphemeralKeyCert signs a device's current ephemeral WireGuard NodePublic
@@ -166,13 +168,15 @@ func (cv *ClientVerifier) VerifyPeerRuntime(
 	}
 
 	return &VerifiedPeerRuntime{
-		StableID:   dev.StableID,
-		NodeKey:    key.NodePublicFromRaw32(mem.B(nodeBytes)),
-		DiscoKey:   key.DiscoPublicFromRaw32(mem.B(discoBytes)),
-		KeySeq:     cert.KeySeq,
-		HomeDERP:   int(rt.HomeDERP),
-		Endpoints:  endpoints,
-		LastSeenMs: rt.LastSeenMs,
+		StableID:      dev.StableID,
+		Generation:    dev.Generation,
+		MachineKeyHex: dev.MachineKeyHex,
+		NodeKey:       key.NodePublicFromRaw32(mem.B(nodeBytes)),
+		DiscoKey:      key.DiscoPublicFromRaw32(mem.B(discoBytes)),
+		KeySeq:        cert.KeySeq,
+		HomeDERP:      int(rt.HomeDERP),
+		Endpoints:     endpoints,
+		LastSeenMs:    rt.LastSeenMs,
 	}, nil
 }
 

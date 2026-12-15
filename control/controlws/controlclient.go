@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,31 +33,45 @@ import (
 const (
 	// DefaultControlKeepaliveInterval drives Cloudflare zero-wake TEXT ping/pong.
 	DefaultControlKeepaliveInterval = 45 * time.Second
+	// DefaultControlKeepaliveTimeout enforces client-driven liveness (chg-y2eyh0: 90 s).
+	DefaultControlKeepaliveTimeout = 90 * time.Second
+	// DefaultRefreshRetryCooldown avoids waking ControlPlaneDO repeatedly if a
+	// projection_refresh or cert_renew request is retried before server rotation.
+	DefaultRefreshRetryCooldown = 5 * time.Minute
+	// DefaultEndpointDebounce coalesces rapid endpoint churn (chg-y2eyh0: >= 1 s).
+	DefaultEndpointDebounce = 1 * time.Second
 	// ControlCloseRevoked matches `ControlPlaneDO` close code 4003.
 	ControlCloseRevoked websocket.StatusCode = 4003
 )
 
 var (
-	ErrControlRevoked = errors.New("controlws: device revoked by control plane (4003)")
-	nextClientID      atomic.Int64
+	ErrControlRevoked   = errors.New("controlws: device revoked by control plane (4003)")
+	ErrKeepaliveTimeout = errors.New("controlws: keepalive pong timeout")
+	nextClientID        atomic.Int64
 )
 
 // ControlClientConfig configures a Cloudflare `ControlPlaneDO` WebSocket
 // `controlclient.Client` implementation.
 type ControlClientConfig struct {
-	Edge              *EdgeClient
-	Verifier          *ClientVerifier
-	Telemetry         *TelemetryRecorder
-	KeepaliveInterval time.Duration
-	NodePrivate       key.NodePrivate
-	DiscoPublic       key.DiscoPublic
-	MachinePublic     key.MachinePublic
-	SelfHomeDERP      int
+	Edge                 *EdgeClient
+	Verifier             *ClientVerifier
+	Telemetry            *TelemetryRecorder
+	KeepaliveInterval    time.Duration
+	KeepaliveTimeout     time.Duration
+	RefreshRetryCooldown time.Duration
+	EndpointDebounce     time.Duration
+	DeviceCertPath       string
+	NodePrivate          key.NodePrivate
+	DiscoPublic          key.DiscoPublic
+	MachinePublic        key.MachinePublic
+	SelfHomeDERP         int
 	// OnNetMap is an optional callback invoked alongside Observer.SetControlClientStatus
 	// (useful for shadow mode observers and integration tests).
 	OnNetMap func(*netmap.NetworkMap)
 	// OnKeepalivePong is invoked when a zero-wake Edge TEXT "pong" arrives.
 	OnKeepalivePong func()
+	// OnDeviceCertRenewed is invoked after a renewed DeviceCert is verified and applied.
+	OnDeviceCertRenewed func(*DeviceCert)
 	// OnRevoked is invoked when the server terminates the socket with 4003.
 	OnRevoked func()
 }
@@ -73,34 +88,53 @@ type controlServerMsg struct {
 // `ControlPlaneDO` (`/v1/control/ws`), verifying signed projections and
 // machine-key-certified peer `EphemeralKeyCert`s before pushing `*netmap.NetworkMap`
 // updates to `LocalBackend` (`controlclient.Observer`).
+type publishedRuntimeSnapshot struct {
+	valid     bool
+	nodePub   key.NodePublic
+	discoPub  key.DiscoPublic
+	homeDERP  int
+	endpoints []netip.AddrPort
+	sentAtMs  uint64
+}
+
 type ControlClient struct {
-	id        int64
-	cfg       ControlClientConfig
-	opts      controlclient.Options
-	logf      logger.Logf
-	keepalive time.Duration
+	id                   int64
+	cfg                  ControlClientConfig
+	opts                 controlclient.Options
+	logf                 logger.Logf
+	keepalive            time.Duration
+	keepaliveTimeout     time.Duration
+	refreshRetryCooldown time.Duration
+	endpointDebounce     time.Duration
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
 
-	mu              sync.Mutex
-	started         bool
-	paused          bool
-	revoked         bool
-	closed          bool
-	activeConn      *websocket.Conn
-	activeWriteMu   sync.Mutex
-	nodePriv        key.NodePrivate
-	discoPub        key.DiscoPublic
-	machinePub      key.MachinePublic
-	selfHomeDERP    int
-	selfEndpoints   []netip.AddrPort
-	selfKeySeq      uint64
-	verifiedPeers   map[string]*VerifiedPeerRuntime
-	lastNetMap      *netmap.NetworkMap
-	updateNotifyCh  chan struct{}
-	unpauseNotifyCh chan struct{}
+	mu                 sync.Mutex
+	started            bool
+	paused             bool
+	revoked            bool
+	closed             bool
+	lkgFailedClosed    bool
+	sessionReady       bool
+	activeConn         *websocket.Conn
+	activeWriteMu      sync.Mutex
+	nodePriv           key.NodePrivate
+	discoPub           key.DiscoPublic
+	machinePub         key.MachinePublic
+	selfHomeDERP       int
+	selfEndpoints      []netip.AddrPort
+	lastPublished      publishedRuntimeSnapshot
+	verifiedPeers      map[string]*VerifiedPeerRuntime
+	lastNetMap         *netmap.NetworkMap
+	lastProjReqAt      time.Time
+	lastCertReqAt      time.Time
+	pendingCertPersist *SignedEnvelope
+	pendingCertParsed  *DeviceCert
+	updateNotifyCh     chan struct{}
+	maintNotifyCh      chan struct{}
+	unpauseNotifyCh    chan struct{}
 }
 
 var _ controlclient.Client = (*ControlClient)(nil)
@@ -108,7 +142,11 @@ var _ controlclient.Client = (*ControlClient)(nil)
 // NewControlClient creates a `controlclient.Client` backed by `ControlPlaneDO`.
 // Call `Login(...)` (or `Start()`) to begin the background WebSocket loop.
 func NewControlClient(opts controlclient.Options, cfg ControlClientConfig) (*ControlClient, error) {
-	if cfg.Edge == nil || cfg.Edge.ParsedCert == nil || cfg.Edge.DeviceCert == nil || len(cfg.Edge.MachinePriv) != ed25519.PrivateKeySize {
+	if cfg.Edge == nil {
+		return nil, errors.New("controlws: incomplete EdgeClient credentials")
+	}
+	devCert, parsedCert := cfg.Edge.Credentials()
+	if parsedCert == nil || devCert == nil || len(cfg.Edge.MachinePriv) != ed25519.PrivateKeySize {
 		return nil, errors.New("controlws: incomplete EdgeClient credentials")
 	}
 	if cfg.Verifier == nil {
@@ -139,25 +177,47 @@ func NewControlClient(opts controlclient.Options, cfg ControlClientConfig) (*Con
 	if keepalive <= 0 {
 		keepalive = DefaultControlKeepaliveInterval
 	}
+	keepaliveTimeout := cfg.KeepaliveTimeout
+	if keepaliveTimeout <= 0 {
+		if keepalive == DefaultControlKeepaliveInterval {
+			keepaliveTimeout = DefaultControlKeepaliveTimeout
+		} else {
+			keepaliveTimeout = 2*keepalive + keepalive/2
+		}
+	}
+	refreshCooldown := cfg.RefreshRetryCooldown
+	if refreshCooldown <= 0 {
+		refreshCooldown = DefaultRefreshRetryCooldown
+	}
+	endpointDebounce := cfg.EndpointDebounce
+	if endpointDebounce == 0 {
+		endpointDebounce = DefaultEndpointDebounce
+	} else if endpointDebounce < 0 {
+		endpointDebounce = 0
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &ControlClient{
-		id:              nextClientID.Add(1),
-		cfg:             cfg,
-		opts:            opts,
-		logf:            logf,
-		keepalive:       keepalive,
-		ctx:             ctx,
-		cancel:          cancel,
-		done:            make(chan struct{}),
-		paused:          opts.StartPaused,
-		nodePriv:        nodePriv,
-		discoPub:        discoPub,
-		machinePub:      machinePub,
-		selfHomeDERP:    cfg.SelfHomeDERP,
-		verifiedPeers:   make(map[string]*VerifiedPeerRuntime),
-		updateNotifyCh:  make(chan struct{}, 1),
-		unpauseNotifyCh: make(chan struct{}, 1),
+		id:                   nextClientID.Add(1),
+		cfg:                  cfg,
+		opts:                 opts,
+		logf:                 logf,
+		keepalive:            keepalive,
+		keepaliveTimeout:     keepaliveTimeout,
+		refreshRetryCooldown: refreshCooldown,
+		endpointDebounce:     endpointDebounce,
+		ctx:                  ctx,
+		cancel:               cancel,
+		done:                 make(chan struct{}),
+		paused:               opts.StartPaused,
+		nodePriv:             nodePriv,
+		discoPub:             discoPub,
+		machinePub:           machinePub,
+		selfHomeDERP:         cfg.SelfHomeDERP,
+		verifiedPeers:        make(map[string]*VerifiedPeerRuntime),
+		updateNotifyCh:       make(chan struct{}, 1),
+		maintNotifyCh:        make(chan struct{}, 1),
+		unpauseNotifyCh:      make(chan struct{}, 1),
 	}
 	if !opts.SkipStartForTests {
 		c.Start()
@@ -260,9 +320,14 @@ func (c *ControlClient) UpdateEndpoints(endpoints []tailcfg.Endpoint) {
 		}
 	}
 	c.mu.Lock()
-	c.selfEndpoints = aps
+	changed := !slices.Equal(c.selfEndpoints, aps)
+	if changed {
+		c.selfEndpoints = aps
+	}
 	c.mu.Unlock()
-	c.signalRuntimeUpdate()
+	if changed {
+		c.signalRuntimeUpdate()
+	}
 }
 
 func (c *ControlClient) SetDiscoPublicKey(dk key.DiscoPublic) {
@@ -276,6 +341,15 @@ func (c *ControlClient) SetDiscoPublicKey(dk key.DiscoPublic) {
 }
 
 func (c *ControlClient) SetIPForwardingBroken(_ bool) {}
+
+// Connected reports whether the control-plane WebSocket is currently live,
+// has published this session's initial runtime_update, and has committed a
+// verified NetworkMap without being revoked, fail-closed, or closed.
+func (c *ControlClient) Connected() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.activeConn != nil && c.sessionReady && !c.revoked && !c.closed && !c.lkgFailedClosed && c.lastNetMap != nil
+}
 
 // LastNetMap returns the most recently verified and built `*netmap.NetworkMap`.
 func (c *ControlClient) LastNetMap() *netmap.NetworkMap {
@@ -300,7 +374,7 @@ func (c *ControlClient) SendRuntimeUpdateNow(ctx context.Context) error {
 	if conn == nil {
 		return errors.New("controlws: not connected")
 	}
-	return c.sendRuntimeUpdate(ctx, conn)
+	return c.sendRuntimeUpdate(ctx, conn, true)
 }
 
 func (c *ControlClient) signalRuntimeUpdate() {
@@ -310,10 +384,18 @@ func (c *ControlClient) signalRuntimeUpdate() {
 	}
 }
 
+func (c *ControlClient) signalMaintenance() {
+	select {
+	case c.maintNotifyCh <- struct{}{}:
+	default:
+	}
+}
+
 func (c *ControlClient) runLoop() {
 	defer close(c.done)
-	backoff := 500 * time.Millisecond
+	const minBackoff = 500 * time.Millisecond
 	const maxBackoff = 30 * time.Second
+	backoff := minBackoff
 
 	for {
 		if c.ctx.Err() != nil {
@@ -335,20 +417,22 @@ func (c *ControlClient) runLoop() {
 			}
 		}
 
-		err := c.runOneSession()
+		sessionStart := time.Now()
+		healthy, err := c.runOneSession()
 		if c.ctx.Err() != nil {
 			return
 		}
 		if errors.Is(err, ErrControlRevoked) {
 			return
 		}
+		if healthy || time.Since(sessionStart) >= maxBackoff {
+			backoff = minBackoff
+		}
 		if err != nil {
 			c.logf("controlws: session ended: %v (reconnecting in %v)", err, backoff)
 		}
 		// Check LKG grace/fail-closed boundary while offline.
-		if c.cfg.Verifier.LkgStatus(uint64(time.Now().UnixMilli()), time.Now()) == LkgFailClosed {
-			c.emitFailClosedStatus(errors.New("controlws: LKG lease expired (fail-closed)"))
-		}
+		c.enforceLkgLease(uint64(time.Now().UnixMilli()), time.Now())
 		select {
 		case <-c.ctx.Done():
 			return
@@ -371,22 +455,23 @@ func (c *ControlClient) controlWSURL() string {
 	return u + "/v1/control/ws"
 }
 
-func (c *ControlClient) runOneSession() error {
+func (c *ControlClient) runOneSession() (bool, error) {
 	dialCtx, dialCancel := context.WithTimeout(c.ctx, 15*time.Second)
 	defer dialCancel()
 
 	ch, err := c.cfg.Edge.FetchChallenge(dialCtx)
 	if err != nil {
-		return fmt.Errorf("fetch challenge: %w", err)
+		return false, fmt.Errorf("fetch challenge: %w", err)
 	}
-	sigHex := SignChallengeProof(c.cfg.Edge.MachinePriv, ch, c.cfg.Edge.ParsedCert, "control-ws")
-	certBytes, err := json.Marshal(c.cfg.Edge.DeviceCert)
+	deviceCert, parsedCert := c.cfg.Edge.Credentials()
+	sigHex := SignChallengeProof(c.cfg.Edge.MachinePriv, ch, parsedCert, "control-ws")
+	certBytes, err := json.Marshal(deviceCert)
 	if err != nil {
-		return err
+		return false, err
 	}
 	chBytes, err := json.Marshal(ch)
 	if err != nil {
-		return err
+		return false, err
 	}
 	hdr := http.Header{}
 	hdr.Set("X-Stormbird-Device-Cert", base64.StdEncoding.EncodeToString(certBytes))
@@ -400,19 +485,21 @@ func (c *ControlClient) runOneSession() error {
 	if err != nil {
 		if resp != nil && resp.StatusCode == http.StatusForbidden {
 			c.handleRevoked()
-			return ErrControlRevoked
+			return false, ErrControlRevoked
 		}
-		return fmt.Errorf("dial control ws: %w", err)
+		return false, fmt.Errorf("dial control ws: %w", err)
 	}
 	conn.SetReadLimit(4 * 1024 * 1024)
 
 	c.mu.Lock()
 	c.activeConn = conn
+	c.sessionReady = false
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
 		if c.activeConn == conn {
 			c.activeConn = nil
+			c.sessionReady = false
 		}
 		c.mu.Unlock()
 		_ = conn.Close(websocket.StatusNormalClosure, "session end")
@@ -421,21 +508,65 @@ func (c *ControlClient) runOneSession() error {
 	sessCtx, sessCancel := context.WithCancel(c.ctx)
 	defer sessCancel()
 
-	// Publish our current signed EphemeralKeyCert & endpoints immediately.
-	if err := c.sendRuntimeUpdate(sessCtx, conn); err != nil {
-		c.logf("controlws: initial runtime_update failed: %v", err)
-	}
+	var sessionHealthy atomic.Bool
 
-	// Keepalive + runtime_update writer goroutine.
+	// Publish our current signed EphemeralKeyCert & endpoints immediately.
+	// Fail the session if initial key publication/persistence fails so runLoop
+	// retries and Connected() never reports healthy before publishing self keys.
+	if err := c.sendRuntimeUpdate(sessCtx, conn, true); err != nil {
+		return false, fmt.Errorf("initial runtime_update: %w", err)
+	}
+	c.mu.Lock()
+	if c.activeConn == conn {
+		c.sessionReady = true
+	}
+	c.mu.Unlock()
+	// Proactively check cert/projection renewal immediately on connect (e.g., if
+	// the device was offline for days and its 7-day DeviceCert is past 50% TTL).
+	c.signalMaintenance()
+
+	// Keepalive, exact monotonic pong-deadline timer, maintenance, and debounced
+	// runtime_update writer goroutine.
 	writeErrCh := make(chan error, 1)
+	pongCh := make(chan struct{}, 1)
 	go func() {
-		ticker := time.NewTicker(c.keepalive)
-		defer ticker.Stop()
+		pingTicker := time.NewTicker(c.keepalive)
+		defer pingTicker.Stop()
+		livenessTimer := time.NewTimer(c.keepaliveTimeout)
+		defer livenessTimer.Stop()
+		var debounceTimer *time.Timer
+		var debounceCh <-chan time.Time
+		stopDebounce := func() {
+			if debounceTimer != nil {
+				if !debounceTimer.Stop() {
+					select {
+					case <-debounceTimer.C:
+					default:
+					}
+				}
+				debounceTimer = nil
+				debounceCh = nil
+			}
+		}
+		defer stopDebounce()
+
 		for {
 			select {
 			case <-sessCtx.Done():
 				return
-			case <-ticker.C:
+			case <-pongCh:
+				if !livenessTimer.Stop() {
+					select {
+					case <-livenessTimer.C:
+					default:
+					}
+				}
+				livenessTimer.Reset(c.keepaliveTimeout)
+			case <-livenessTimer.C:
+				writeErrCh <- ErrKeepaliveTimeout
+				sessCancel()
+				return
+			case <-pingTicker.C:
 				wctx, wcancel := context.WithTimeout(sessCtx, 5*time.Second)
 				c.activeWriteMu.Lock()
 				err := conn.Write(wctx, websocket.MessageText, []byte("ping"))
@@ -443,11 +574,38 @@ func (c *ControlClient) runOneSession() error {
 				wcancel()
 				if err != nil {
 					writeErrCh <- err
+					sessCancel()
+					return
+				}
+				if err := c.maybeSendMaintenance(sessCtx, conn); err != nil {
+					writeErrCh <- err
+					sessCancel()
+					return
+				}
+			case <-c.maintNotifyCh:
+				if err := c.maybeSendMaintenance(sessCtx, conn); err != nil {
+					writeErrCh <- err
+					sessCancel()
 					return
 				}
 			case <-c.updateNotifyCh:
-				if err := c.sendRuntimeUpdate(sessCtx, conn); err != nil {
+				if c.endpointDebounce <= 0 {
+					if err := c.sendRuntimeUpdate(sessCtx, conn, false); err != nil {
+						writeErrCh <- err
+						sessCancel()
+						return
+					}
+					continue
+				}
+				stopDebounce()
+				debounceTimer = time.NewTimer(c.endpointDebounce)
+				debounceCh = debounceTimer.C
+			case <-debounceCh:
+				debounceTimer = nil
+				debounceCh = nil
+				if err := c.sendRuntimeUpdate(sessCtx, conn, false); err != nil {
 					writeErrCh <- err
+					sessCancel()
 					return
 				}
 			}
@@ -459,19 +617,23 @@ func (c *ControlClient) runOneSession() error {
 		if err != nil {
 			if websocket.CloseStatus(err) == ControlCloseRevoked {
 				c.handleRevoked()
-				return ErrControlRevoked
+				return false, ErrControlRevoked
 			}
 			select {
 			case werr := <-writeErrCh:
-				return werr
+				return sessionHealthy.Load(), werr
 			default:
-				return err
+				return sessionHealthy.Load(), err
 			}
 		}
 		if msgType != websocket.MessageText {
 			continue
 		}
 		if string(data) == "pong" {
+			select {
+			case pongCh <- struct{}{}:
+			default:
+			}
 			if c.cfg.Telemetry != nil {
 				c.cfg.Telemetry.RecordWSKeepalivePong(0)
 			}
@@ -480,25 +642,154 @@ func (c *ControlClient) runOneSession() error {
 			}
 			continue
 		}
-		c.handleServerMessage(data)
+		if c.handleServerMessage(data) {
+			sessionHealthy.Store(true)
+		}
 	}
 }
 
-func (c *ControlClient) sendRuntimeUpdate(ctx context.Context, conn *websocket.Conn) error {
+func (c *ControlClient) sendControlTextJSON(ctx context.Context, conn *websocket.Conn, payload any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	wctx, wcancel := context.WithTimeout(ctx, 5*time.Second)
+	defer wcancel()
+	c.activeWriteMu.Lock()
+	err = conn.Write(wctx, websocket.MessageText, raw)
+	c.activeWriteMu.Unlock()
+	return err
+}
+
+func (c *ControlClient) enforceLkgLease(wallNowMs uint64, monoNow time.Time) LkgStatus {
+	status := c.cfg.Verifier.LkgStatus(wallNowMs, monoNow)
+	if status != LkgFailClosed {
+		return status
+	}
 	c.mu.Lock()
-	c.selfKeySeq++
-	seq := c.selfKeySeq
-	nodePub := c.nodePriv.Public()
-	discoPub := c.discoPub
-	homeDERP := c.selfHomeDERP
-	eps := make([]string, 0, len(c.selfEndpoints))
-	for _, ap := range c.selfEndpoints {
-		eps = append(eps, ap.String())
+	alreadyFailed := c.lkgFailedClosed
+	prevNetMap := c.lastNetMap
+	c.lkgFailedClosed = true
+	clear(c.verifiedPeers)
+	c.lastNetMap = nil
+	c.mu.Unlock()
+	if !alreadyFailed {
+		c.emitFailClosedStatus(prevNetMap, errors.New("controlws: LKG lease expired (fail-closed)"))
+	}
+	return status
+}
+
+func (c *ControlClient) maybeSendMaintenance(ctx context.Context, conn *websocket.Conn) error {
+	now := time.Now()
+	nowMs := uint64(now.UnixMilli())
+
+	// Enforce LKG lease expiry even while the WebSocket stays connected.
+	c.enforceLkgLease(nowMs, now)
+
+	// Retry any pending DeviceCert atomic persistence after a transient disk error.
+	c.mu.Lock()
+	pendEnv := c.pendingCertPersist
+	pendParsed := c.pendingCertParsed
+	c.mu.Unlock()
+	if pendEnv != nil && c.cfg.DeviceCertPath != "" {
+		if err := persistFileAtomic0600(c.cfg.DeviceCertPath, pendEnv); err == nil {
+			c.mu.Lock()
+			if c.pendingCertPersist == pendEnv {
+				c.pendingCertPersist = nil
+				c.pendingCertParsed = nil
+			}
+			c.mu.Unlock()
+			if c.cfg.OnDeviceCertRenewed != nil && pendParsed != nil {
+				cp := *pendParsed
+				c.cfg.OnDeviceCertRenewed(&cp)
+			}
+		} else {
+			c.logf("controlws: retry persisting renewed device_cert failed: %v", err)
+		}
+	}
+
+	var needProjRefresh, needCertRenew, needKeyCertRenew bool
+
+	if proj := c.cfg.Verifier.ActiveProjection(); proj != nil && proj.NotAfterMs > proj.IssuedAtMs {
+		leaseMs := proj.NotAfterMs - proj.IssuedAtMs
+		if nowMs >= proj.IssuedAtMs+leaseMs/2 {
+			c.mu.Lock()
+			if c.lastProjReqAt.IsZero() || now.Sub(c.lastProjReqAt) >= c.refreshRetryCooldown {
+				c.lastProjReqAt = now
+				needProjRefresh = true
+			}
+			c.mu.Unlock()
+		}
+	}
+
+	if _, cert := c.cfg.Edge.Credentials(); cert != nil && cert.ExpiresAtMs > cert.IssuedAtMs {
+		ttlMs := cert.ExpiresAtMs - cert.IssuedAtMs
+		if nowMs >= cert.IssuedAtMs+ttlMs/2 {
+			c.mu.Lock()
+			if c.lastCertReqAt.IsZero() || now.Sub(c.lastCertReqAt) >= c.refreshRetryCooldown {
+				c.lastCertReqAt = now
+				needCertRenew = true
+			}
+			c.mu.Unlock()
+		}
+	}
+
+	c.mu.Lock()
+	if c.lastPublished.valid && nowMs >= c.lastPublished.sentAtMs+MaxEphemeralKeyCertTTLMs/2 {
+		needKeyCertRenew = true
 	}
 	c.mu.Unlock()
 
+	if needProjRefresh {
+		if err := c.sendControlTextJSON(ctx, conn, map[string]string{"type": "projection_refresh"}); err != nil {
+			return err
+		}
+	}
+	if needCertRenew {
+		if err := c.sendControlTextJSON(ctx, conn, map[string]string{"type": "cert_renew"}); err != nil {
+			return err
+		}
+	}
+	if needKeyCertRenew {
+		if err := c.sendRuntimeUpdate(ctx, conn, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *ControlClient) sendRuntimeUpdate(ctx context.Context, conn *websocket.Conn, force bool) error {
+	_, cert := c.cfg.Edge.Credentials()
+	if cert == nil {
+		return errors.New("controlws: missing parsed DeviceCert")
+	}
+
+	c.mu.Lock()
+	nodePub := c.nodePriv.Public()
+	discoPub := c.discoPub
+	homeDERP := c.selfHomeDERP
+	selfEps := append([]netip.AddrPort(nil), c.selfEndpoints...)
+	if !force && c.lastPublished.valid &&
+		c.lastPublished.nodePub == nodePub &&
+		c.lastPublished.discoPub == discoPub &&
+		c.lastPublished.homeDERP == homeDERP &&
+		slices.Equal(c.lastPublished.endpoints, selfEps) {
+		c.mu.Unlock()
+		return nil
+	}
+	c.mu.Unlock()
+
+	seq, err := c.cfg.Verifier.NextSelfKeySeq(cert.StableID, cert.Generation)
+	if err != nil {
+		return fmt.Errorf("allocate monotonic key_seq: %w", err)
+	}
+
+	eps := make([]string, 0, len(selfEps))
+	for _, ap := range selfEps {
+		eps = append(eps, ap.String())
+	}
+
 	nowMs := uint64(time.Now().UnixMilli())
-	cert := c.cfg.Edge.ParsedCert
 	keyCert, err := SignEphemeralKeyCert(
 		c.cfg.Edge.MachinePriv,
 		fmt.Sprintf("%s-gen-%d", cert.StableID, cert.Generation),
@@ -523,23 +814,27 @@ func (c *ControlClient) sendRuntimeUpdate(ctx context.Context, conn *websocket.C
 			LastSeenMs:       nowMs,
 		},
 	}
-	raw, err := json.Marshal(msg)
-	if err != nil {
+	if err := c.sendControlTextJSON(ctx, conn, msg); err != nil {
 		return err
 	}
-	wctx, wcancel := context.WithTimeout(ctx, 5*time.Second)
-	defer wcancel()
-	c.activeWriteMu.Lock()
-	err = conn.Write(wctx, websocket.MessageText, raw)
-	c.activeWriteMu.Unlock()
-	return err
+	c.mu.Lock()
+	c.lastPublished = publishedRuntimeSnapshot{
+		valid:     true,
+		nodePub:   nodePub,
+		discoPub:  discoPub,
+		homeDERP:  homeDERP,
+		endpoints: selfEps,
+		sentAtMs:  nowMs,
+	}
+	c.mu.Unlock()
+	return nil
 }
 
-func (c *ControlClient) handleServerMessage(data []byte) {
+func (c *ControlClient) handleServerMessage(data []byte) bool {
 	var msg controlServerMsg
 	if err := json.Unmarshal(data, &msg); err != nil {
 		c.logf("controlws: ignoring malformed server message: %v", err)
-		return
+		return false
 	}
 	wallNowMs := uint64(time.Now().UnixMilli())
 	monoNow := time.Now()
@@ -547,21 +842,26 @@ func (c *ControlClient) handleServerMessage(data []byte) {
 	switch msg.Type {
 	case "projection":
 		if msg.Envelope == nil {
-			return
+			return false
 		}
 		proj, err := c.cfg.Verifier.VerifyAndCommitProjection(msg.Envelope, msg.Delegation, wallNowMs, monoNow)
 		if err != nil {
 			c.logf("controlws: rejected projection: %v", err)
-			return
+			return false
 		}
+		c.mu.Lock()
+		c.lkgFailedClosed = false
+		c.mu.Unlock()
 		if c.cfg.Telemetry != nil {
 			c.cfg.Telemetry.RecordControlProjection(proj.TrustEpoch, proj.PolicyRevision, len(proj.Devices))
 		}
 		c.pruneAndRebuildLocked(proj)
+		c.signalMaintenance()
+		return true
 	case "runtime_snapshot":
 		proj := c.cfg.Verifier.ActiveProjection()
 		if proj == nil {
-			return
+			return false
 		}
 		changed := false
 		for _, rt := range msg.Runtimes {
@@ -574,36 +874,69 @@ func (c *ControlClient) handleServerMessage(data []byte) {
 		}
 	case "device_cert":
 		if msg.Envelope == nil {
-			return
+			return false
 		}
 		if VerifyEnvelope(msg.Envelope, DomainDeviceCert, c.cfg.Verifier.authorityPub) != nil {
 			c.logf("controlws: rejected renewed device_cert with invalid signature")
-			return
+			return false
 		}
 		var renewed DeviceCert
 		if decodeStrictJSON(msg.Envelope.Payload, &renewed) != nil {
-			return
+			return false
 		}
-		if renewed.StableID != c.cfg.Edge.ParsedCert.StableID || renewed.Generation != c.cfg.Edge.ParsedCert.Generation {
-			return
+		_, curCert := c.cfg.Edge.Credentials()
+		if curCert == nil ||
+			renewed.Version != 1 ||
+			renewed.StableID != curCert.StableID ||
+			renewed.Generation != curCert.Generation ||
+			renewed.MachineKeyHex != curCert.MachineKeyHex ||
+			renewed.AuthEpoch < curCert.AuthEpoch ||
+			renewed.ExpiresAtMs <= renewed.IssuedAtMs ||
+			renewed.ExpiresAtMs <= curCert.ExpiresAtMs {
+			c.logf("controlws: rejected renewed device_cert failing identity/expiry invariants")
+			return false
 		}
-		c.mu.Lock()
-		c.cfg.Edge.DeviceCert = msg.Envelope
-		c.cfg.Edge.ParsedCert = &renewed
-		c.mu.Unlock()
+		persisted := true
+		if c.cfg.DeviceCertPath != "" {
+			if err := persistFileAtomic0600(c.cfg.DeviceCertPath, msg.Envelope); err != nil {
+				persisted = false
+				c.logf("controlws: failed to persist renewed device_cert to %s (will retry): %v", c.cfg.DeviceCertPath, err)
+				c.mu.Lock()
+				c.pendingCertPersist = msg.Envelope
+				cp := renewed
+				c.pendingCertParsed = &cp
+				c.mu.Unlock()
+			} else {
+				c.mu.Lock()
+				c.pendingCertPersist = nil
+				c.pendingCertParsed = nil
+				c.mu.Unlock()
+			}
+		}
+		c.cfg.Edge.UpdateDeviceCert(msg.Envelope, &renewed)
+		if persisted && c.cfg.OnDeviceCertRenewed != nil {
+			cp := renewed
+			c.cfg.OnDeviceCertRenewed(&cp)
+		}
 	case "runtime_update":
 		proj := c.cfg.Verifier.ActiveProjection()
 		if proj == nil || msg.Runtime == nil {
-			return
+			return false
 		}
 		if c.ingestPeerRuntime(proj, msg.Runtime, wallNowMs) {
 			c.rebuildAndPublish(proj)
 		}
 	}
+	return false
 }
 
 func (c *ControlClient) ingestPeerRuntime(proj *SecurityProjection, rt *NodeRuntime, wallNowMs uint64) bool {
-	if rt == nil || rt.StableID == c.cfg.Edge.ParsedCert.StableID {
+	if c.enforceLkgLease(wallNowMs, time.Now()) != LkgActive {
+		// Per chg-y2eyh0: degraded grace / fail-closed MUST NOT admit new peer sessions.
+		return false
+	}
+	_, curCert := c.cfg.Edge.Credentials()
+	if rt == nil || curCert == nil || rt.StableID == curCert.StableID {
 		return false
 	}
 	var dev *AuthoritativeDevice
@@ -628,19 +961,28 @@ func (c *ControlClient) ingestPeerRuntime(proj *SecurityProjection, rt *NodeRunt
 }
 
 func (c *ControlClient) pruneAndRebuildLocked(proj *SecurityProjection) {
-	activeByID := make(map[string]uint64, len(proj.Devices))
+	type activeIdentity struct {
+		gen           uint64
+		machineKeyHex string
+	}
+	activeByID := make(map[string]activeIdentity, len(proj.Devices))
 	revoked := make(map[string]struct{}, len(proj.RevokedStableIDs))
 	for _, r := range proj.RevokedStableIDs {
 		revoked[r] = struct{}{}
 	}
 	for _, d := range proj.Devices {
-		if _, isRev := revoked[d.StableID]; !isRev {
-			activeByID[d.StableID] = d.Generation
+		if _, isRev := revoked[d.StableID]; isRev {
+			continue
 		}
+		if minEpoch, ok := proj.MinAuthEpochs[d.StableID]; ok && d.AuthEpoch < minEpoch {
+			continue
+		}
+		activeByID[d.StableID] = activeIdentity{gen: d.Generation, machineKeyHex: d.MachineKeyHex}
 	}
 	c.mu.Lock()
-	for id := range c.verifiedPeers {
-		if _, ok := activeByID[id]; !ok {
+	for id, rt := range c.verifiedPeers {
+		ident, ok := activeByID[id]
+		if !ok || rt.Generation != ident.gen || rt.MachineKeyHex != ident.machineKeyHex {
 			delete(c.verifiedPeers, id)
 		}
 	}
@@ -662,8 +1004,12 @@ func (c *ControlClient) rebuildAndPublish(proj *SecurityProjection) {
 	nodePriv := c.nodePriv
 	c.mu.Unlock()
 
+	_, curCert := c.cfg.Edge.Credentials()
+	if curCert == nil {
+		return
+	}
 	nm, err := BuildNetworkMap(
-		c.cfg.Edge.ParsedCert.StableID,
+		curCert.StableID,
 		proj,
 		peersCopy,
 		nodePub,
@@ -703,28 +1049,44 @@ func (c *ControlClient) handleRevoked() {
 		c.mu.Unlock()
 		return
 	}
+	prevNetMap := c.lastNetMap
 	c.revoked = true
 	clear(c.verifiedPeers)
 	c.lastNetMap = nil
 	c.mu.Unlock()
 
-	c.emitFailClosedStatus(ErrControlRevoked)
+	c.emitFailClosedStatus(prevNetMap, ErrControlRevoked)
 	if c.cfg.Telemetry != nil {
-		c.cfg.Telemetry.RecordControlRevoked(c.cfg.Edge.ParsedCert.StableID)
+		if _, curCert := c.cfg.Edge.Credentials(); curCert != nil {
+			c.cfg.Telemetry.RecordControlRevoked(curCert.StableID)
+		}
 	}
 	if c.cfg.OnRevoked != nil {
 		c.cfg.OnRevoked()
 	}
 }
 
-func (c *ControlClient) emitFailClosedStatus(err error) {
-	if c.opts.Observer != nil {
+func (c *ControlClient) emitFailClosedStatus(prevNetMap *netmap.NetworkMap, err error) {
+	if c.opts.Observer == nil {
+		return
+	}
+	// LocalBackend returns early when st.Err != nil without applying st.NetMap.
+	// First publish an Err==nil peerless NetMap to evict all active WireGuard
+	// peers immediately, then publish the error status.
+	if prevNetMap != nil {
+		evicted := *prevNetMap
+		evicted.Peers = nil
 		c.opts.Observer.SetControlClientStatus(c, controlclient.Status{
-			Err:       err,
-			LoggedIn:  false,
+			LoggedIn:  true,
 			InMapPoll: false,
+			NetMap:    &evicted,
 		})
 	}
+	c.opts.Observer.SetControlClientStatus(c, controlclient.Status{
+		Err:       err,
+		LoggedIn:  false,
+		InMapPoll: false,
+	})
 }
 
 // DerpTokenProvider caches <= 5 min Edge-minted DERP admission tokens per region

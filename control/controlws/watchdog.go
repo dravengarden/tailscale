@@ -4,6 +4,9 @@
 package controlws
 
 import (
+	"encoding/json"
+	"errors"
+	"os"
 	"sync"
 	"time"
 )
@@ -61,13 +64,22 @@ type RollbackReceipt struct {
 // MigrationWatchdog observes CF tailnet health continuously during canary rollout
 // and automatically rolls back to ModeLegacyOnly on sustained anomalies.
 type MigrationWatchdog struct {
-	mu                  sync.Mutex
-	mode                RolloutMode
-	cfg                 WatchdogConfig
-	consecutiveFailures int
-	rollbackCount       uint64
-	lastReceipt         *RollbackReceipt
-	telemetry           *TelemetryRecorder
+	mu                    sync.Mutex
+	mode                  RolloutMode
+	cfg                   WatchdogConfig
+	consecutiveFailures   int
+	rollbackCount         uint64
+	lastReceipt           *RollbackReceipt
+	pendingReceiptPersist bool
+	telemetry             *TelemetryRecorder
+}
+
+func isValidRollbackReceipt(rec *RollbackReceipt) bool {
+	return rec != nil &&
+		!rec.TriggeredAt.IsZero() &&
+		!rec.CooldownUntil.IsZero() &&
+		rec.CooldownUntil.After(rec.TriggeredAt) &&
+		rec.Reason != ""
 }
 
 func NewMigrationWatchdog(initial RolloutMode, cfg WatchdogConfig, telemetry *TelemetryRecorder) *MigrationWatchdog {
@@ -83,11 +95,45 @@ func NewMigrationWatchdog(initial RolloutMode, cfg WatchdogConfig, telemetry *Te
 	if cfg.RollbackCooldown <= 0 {
 		cfg.RollbackCooldown = 30 * time.Minute
 	}
-	return &MigrationWatchdog{
+	w := &MigrationWatchdog{
 		mode:      initial,
 		cfg:       cfg,
 		telemetry: telemetry,
 	}
+	if initial == ModeCFCanaryGuarded && cfg.ReceiptPath != "" {
+		raw, err := os.ReadFile(cfg.ReceiptPath)
+		if err == nil {
+			var rec RollbackReceipt
+			if json.Unmarshal(raw, &rec) == nil && isValidRollbackReceipt(&rec) {
+				if time.Now().Before(rec.CooldownUntil) {
+					w.mode = ModeLegacyOnly
+					w.lastReceipt = &rec
+				}
+			} else {
+				// Fail-closed: corrupt/empty/null rollback receipt prevents bypassing cooldown.
+				w.mode = ModeLegacyOnly
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			// Fail-closed on unreadable receipt file.
+			w.mode = ModeLegacyOnly
+		}
+	}
+	return w
+}
+
+// RetryPendingReceipt retries persisting the rollback receipt if a previous
+// atomic write failed transiently.
+func (w *MigrationWatchdog) RetryPendingReceipt() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.pendingReceiptPersist || w.lastReceipt == nil || w.cfg.ReceiptPath == "" {
+		return nil
+	}
+	if err := persistFileAtomic0600(w.cfg.ReceiptPath, w.lastReceipt); err != nil {
+		return err
+	}
+	w.pendingReceiptPersist = false
+	return nil
 }
 
 func (w *MigrationWatchdog) Mode() RolloutMode {
@@ -145,7 +191,11 @@ func (w *MigrationWatchdog) Observe(s HealthSample) (rolledBack bool, receipt *R
 	w.rollbackCount++
 	w.lastReceipt = rec
 	if w.cfg.ReceiptPath != "" {
-		_ = persistFileAtomic0600(w.cfg.ReceiptPath, rec)
+		if err := persistFileAtomic0600(w.cfg.ReceiptPath, rec); err != nil {
+			w.pendingReceiptPersist = true
+		} else {
+			w.pendingReceiptPersist = false
+		}
 	}
 	if w.telemetry != nil {
 		w.telemetry.RecordWatchdogRollback(rec)
