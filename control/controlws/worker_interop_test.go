@@ -207,6 +207,9 @@ func TestLiveWorkerdGoInterop(t *testing.T) {
 			gotServerInfo = true
 			continue
 		}
+		if _, ok := msg.(derp.KeepAliveMessage); ok {
+			continue
+		}
 		p, ok := msg.(derp.ReceivedPacket)
 		if !ok {
 			t.Fatalf("unexpected DERP message %T", msg)
@@ -221,19 +224,24 @@ func TestLiveWorkerdGoInterop(t *testing.T) {
 		t.Fatalf("packet mismatch: src=%v data=%q", pkt.Source, string(pkt.Data))
 	}
 
-	// Wait briefly to confirm zero-wake Edge TEXT ping/pong keepalive succeeds over live workerd!
-	// Drain one additional packet on hawkClient to ensure Read loop observes Edge "pong".
+	// Wait briefly to confirm zero-wake Edge TEXT ping/pong keepalive succeeds over live workerd
+	// and synthesizes a 5-byte FrameKeepAlive so derp.Client.Recv() resets its 120s deadline.
 	wgPayload := []byte("wg-live-workerd-interop-frame")
 	time.Sleep(180 * time.Millisecond)
 	if err := mbaClient.Send(hawkNodePriv.Public(), wgPayload); err != nil {
 		t.Fatalf("mba Send wg: %v", err)
 	}
+	var gotKeepAlive bool
 	for {
 		msg, err := hawkClient.Recv()
 		if err != nil {
 			t.Fatalf("hawk Recv: %v", err)
 		}
 		if _, ok := msg.(derp.ServerInfoMessage); ok {
+			continue
+		}
+		if _, ok := msg.(derp.KeepAliveMessage); ok {
+			gotKeepAlive = true
 			continue
 		}
 		p, ok := msg.(derp.ReceivedPacket)
@@ -248,10 +256,23 @@ func TestLiveWorkerdGoInterop(t *testing.T) {
 	if pongs.Load() == 0 {
 		t.Fatalf("expected >= 1 zero-wake Edge pong on live workerd, got 0")
 	}
+	if !gotKeepAlive {
+		t.Fatalf("expected synthesized derp.KeepAliveMessage on hawk after Edge pong")
+	}
 
 	// 5. Revoke mba via ControlPlaneDO -> live mba derphttp.Client must get kicked!
 	_ = postMutate(fx.RevokeMbaReq)
-	_, recvErr := mbaClient.Recv()
+	var recvErr error
+	for i := 0; i < 16; i++ {
+		var msg derp.ReceivedMessage
+		msg, recvErr = mbaClient.Recv()
+		if recvErr != nil {
+			break
+		}
+		if _, ok := msg.(derp.KeepAliveMessage); ok {
+			continue
+		}
+	}
 	if recvErr == nil {
 		t.Fatalf("expected revoked mbaClient.Recv() to fail after push-kick")
 	}
