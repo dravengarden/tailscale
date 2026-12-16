@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -40,27 +41,35 @@ const (
 	DefaultRefreshRetryCooldown = 5 * time.Minute
 	// DefaultEndpointDebounce coalesces rapid endpoint churn (chg-y2eyh0: >= 1 s).
 	DefaultEndpointDebounce = 1 * time.Second
+	// DefaultUnauthorizedMinBackoff / MaxBackoff prevent hammering /v1/control/ws
+	// every 30 s when a device's 7-day DeviceCert has expired while offline.
+	DefaultUnauthorizedMinBackoff = 1 * time.Minute
+	DefaultUnauthorizedMaxBackoff = 15 * time.Minute
 	// ControlCloseRevoked matches `ControlPlaneDO` close code 4003.
 	ControlCloseRevoked websocket.StatusCode = 4003
 )
 
 var (
-	ErrControlRevoked   = errors.New("controlws: device revoked by control plane (4003)")
-	ErrKeepaliveTimeout = errors.New("controlws: keepalive pong timeout")
-	nextClientID        atomic.Int64
+	ErrControlRevoked      = errors.New("controlws: device revoked by control plane (4003)")
+	ErrControlUnauthorized = errors.New("controlws: device credentials rejected by edge/control (401)")
+	ErrKeepaliveTimeout    = errors.New("controlws: keepalive pong timeout")
+	nextClientID           atomic.Int64
 )
 
 // ControlClientConfig configures a Cloudflare `ControlPlaneDO` WebSocket
 // `controlclient.Client` implementation.
 type ControlClientConfig struct {
-	Edge                 *EdgeClient
-	Verifier             *ClientVerifier
-	Telemetry            *TelemetryRecorder
-	KeepaliveInterval    time.Duration
-	KeepaliveTimeout     time.Duration
-	RefreshRetryCooldown time.Duration
-	EndpointDebounce     time.Duration
-	DeviceCertPath       string
+	Edge                   *EdgeClient
+	Verifier               *ClientVerifier
+	Telemetry              *TelemetryRecorder
+	KeepaliveInterval      time.Duration
+	KeepaliveTimeout       time.Duration
+	RefreshRetryCooldown   time.Duration
+	EndpointDebounce       time.Duration
+	UnauthorizedMinBackoff  time.Duration
+	UnauthorizedMaxBackoff  time.Duration
+	BackoffLkgCheckInterval time.Duration
+	DeviceCertPath          string
 	NodePrivate          key.NodePrivate
 	DiscoPublic          key.DiscoPublic
 	MachinePublic        key.MachinePublic
@@ -102,10 +111,13 @@ type ControlClient struct {
 	cfg                  ControlClientConfig
 	opts                 controlclient.Options
 	logf                 logger.Logf
-	keepalive            time.Duration
-	keepaliveTimeout     time.Duration
-	refreshRetryCooldown time.Duration
-	endpointDebounce     time.Duration
+	keepalive              time.Duration
+	keepaliveTimeout       time.Duration
+	refreshRetryCooldown   time.Duration
+	endpointDebounce       time.Duration
+	unauthorizedMinBackoff  time.Duration
+	unauthorizedMaxBackoff  time.Duration
+	backoffLkgCheckInterval time.Duration
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -195,17 +207,35 @@ func NewControlClient(opts controlclient.Options, cfg ControlClientConfig) (*Con
 	} else if endpointDebounce < 0 {
 		endpointDebounce = 0
 	}
+	unauthMin := cfg.UnauthorizedMinBackoff
+	if unauthMin <= 0 {
+		unauthMin = DefaultUnauthorizedMinBackoff
+	}
+	unauthMax := cfg.UnauthorizedMaxBackoff
+	if unauthMax <= 0 {
+		unauthMax = DefaultUnauthorizedMaxBackoff
+	}
+	if unauthMax < unauthMin {
+		unauthMax = unauthMin
+	}
+	lkgCheckInterval := cfg.BackoffLkgCheckInterval
+	if lkgCheckInterval <= 0 {
+		lkgCheckInterval = 30 * time.Second
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &ControlClient{
-		id:                   nextClientID.Add(1),
-		cfg:                  cfg,
-		opts:                 opts,
-		logf:                 logf,
-		keepalive:            keepalive,
-		keepaliveTimeout:     keepaliveTimeout,
-		refreshRetryCooldown: refreshCooldown,
-		endpointDebounce:     endpointDebounce,
+		id:                      nextClientID.Add(1),
+		cfg:                     cfg,
+		opts:                    opts,
+		logf:                    logf,
+		keepalive:               keepalive,
+		keepaliveTimeout:        keepaliveTimeout,
+		refreshRetryCooldown:    refreshCooldown,
+		endpointDebounce:        endpointDebounce,
+		unauthorizedMinBackoff:  unauthMin,
+		unauthorizedMaxBackoff:  unauthMax,
+		backoffLkgCheckInterval: lkgCheckInterval,
 		ctx:                  ctx,
 		cancel:               cancel,
 		done:                 make(chan struct{}),
@@ -396,6 +426,7 @@ func (c *ControlClient) runLoop() {
 	const minBackoff = 500 * time.Millisecond
 	const maxBackoff = 30 * time.Second
 	backoff := minBackoff
+	authBackoff := c.unauthorizedMinBackoff
 
 	for {
 		if c.ctx.Err() != nil {
@@ -427,20 +458,60 @@ func (c *ControlClient) runLoop() {
 		}
 		if healthy || time.Since(sessionStart) >= maxBackoff {
 			backoff = minBackoff
+			authBackoff = c.unauthorizedMinBackoff
 		}
-		if err != nil {
-			c.logf("controlws: session ended: %v (reconnecting in %v)", err, backoff)
-		}
-		// Check LKG grace/fail-closed boundary while offline.
-		c.enforceLkgLease(uint64(time.Now().UnixMilli()), time.Now())
-		select {
-		case <-c.ctx.Done():
-			return
-		case <-time.After(backoff):
+		waitFor := backoff
+		if errors.Is(err, ErrControlUnauthorized) {
+			// Avoid hammering the Edge every 30s with an expired DeviceCert;
+			// back off up to 15m and re-check disk in case an operator refreshed it.
+			waitFor = authBackoff
+			authBackoff *= 2
+			if authBackoff > c.unauthorizedMaxBackoff {
+				authBackoff = c.unauthorizedMaxBackoff
+			}
+		} else {
 			backoff *= 2
 			if backoff > maxBackoff {
 				backoff = maxBackoff
 			}
+		}
+		if err != nil {
+			c.logf("controlws: session ended: %v (reconnecting in %v)", err, waitFor)
+		}
+		// Wait in <=30s slices so offline LKG fail-closed eviction is never delayed
+		// by a long 401 backoff, and wake early if an operator refreshed DeviceCertPath.
+		if !c.sleepBackoffWithLkgCheck(waitFor, errors.Is(err, ErrControlUnauthorized)) {
+			return
+		}
+	}
+}
+
+func (c *ControlClient) sleepBackoffWithLkgCheck(waitFor time.Duration, checkCertReload bool) bool {
+	maxSlice := c.backoffLkgCheckInterval
+	if maxSlice <= 0 {
+		maxSlice = 30 * time.Second
+	}
+	deadline := time.Now().Add(waitFor)
+	for {
+		c.enforceLkgLease(uint64(time.Now().UnixMilli()), time.Now())
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return true
+		}
+		slice := remaining
+		if slice > maxSlice {
+			slice = maxSlice
+		}
+		timer := time.NewTimer(slice)
+		select {
+		case <-c.ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+		c.enforceLkgLease(uint64(time.Now().UnixMilli()), time.Now())
+		if checkCertReload && c.tryReloadDeviceCertFromDisk() {
+			return true
 		}
 	}
 }
@@ -455,9 +526,48 @@ func (c *ControlClient) controlWSURL() string {
 	return u + "/v1/control/ws"
 }
 
+func (c *ControlClient) tryReloadDeviceCertFromDisk() bool {
+	if c.cfg.DeviceCertPath == "" {
+		return false
+	}
+	raw, err := os.ReadFile(c.cfg.DeviceCertPath)
+	if err != nil {
+		return false
+	}
+	var env SignedEnvelope
+	if json.Unmarshal(raw, &env) != nil {
+		return false
+	}
+	if VerifyEnvelope(&env, DomainDeviceCert, c.cfg.Verifier.authorityPub) != nil {
+		return false
+	}
+	var reloaded DeviceCert
+	if decodeStrictJSON(env.Payload, &reloaded) != nil {
+		return false
+	}
+	_, cur := c.cfg.Edge.Credentials()
+	if cur == nil ||
+		reloaded.Version != 1 ||
+		reloaded.StableID != cur.StableID ||
+		reloaded.Generation != cur.Generation ||
+		reloaded.MachineKeyHex != cur.MachineKeyHex ||
+		reloaded.AuthEpoch < cur.AuthEpoch ||
+		reloaded.ExpiresAtMs <= reloaded.IssuedAtMs ||
+		reloaded.ExpiresAtMs <= cur.ExpiresAtMs {
+		return false
+	}
+	c.cfg.Edge.UpdateDeviceCert(&env, &reloaded)
+	return true
+}
+
 func (c *ControlClient) runOneSession() (bool, error) {
 	dialCtx, dialCancel := context.WithTimeout(c.ctx, 15*time.Second)
 	defer dialCancel()
+
+	// If local DeviceCert is expired, check whether an operator refreshed it on disk.
+	if _, cur := c.cfg.Edge.Credentials(); cur != nil && uint64(time.Now().UnixMilli()) >= cur.ExpiresAtMs {
+		c.tryReloadDeviceCertFromDisk()
+	}
 
 	ch, err := c.cfg.Edge.FetchChallenge(dialCtx)
 	if err != nil {
@@ -486,6 +596,10 @@ func (c *ControlClient) runOneSession() (bool, error) {
 		if resp != nil && resp.StatusCode == http.StatusForbidden {
 			c.handleRevoked()
 			return false, ErrControlRevoked
+		}
+		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
+			c.tryReloadDeviceCertFromDisk()
+			return false, fmt.Errorf("%w: %v", ErrControlUnauthorized, err)
 		}
 		return false, fmt.Errorf("dial control ws: %w", err)
 	}

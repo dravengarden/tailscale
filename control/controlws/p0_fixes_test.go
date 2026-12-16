@@ -681,3 +681,218 @@ func TestGuardedControlClientFallbackAndWatchdogCooldown(t *testing.T) {
 		t.Fatalf("expected EdgeClient.Clone credential update to propagate to parent")
 	}
 }
+
+func TestControlUnauthorizedBackoffAndDiskCertReload(t *testing.T) {
+	nowMs := uint64(time.Now().UnixMilli())
+	// Start with an already-expired DeviceCert so server rejects with 401.
+	rootPub, authPub, authPriv, machinePub, machinePriv, expiredEnv, expiredCert := makeTestAuthorityAndDevice(
+		t, "dev-unauth", nowMs-8*24*3600*1000, nowMs-1000,
+	)
+	projEnv := makeTestProjection(t, authPriv, 1, nowMs-1000, nowMs+24*3600*1000, "dev-unauth", machinePub)
+
+	freshCert := DeviceCert{
+		Version:       1,
+		StableID:      "dev-unauth",
+		Generation:    1,
+		MachineKeyHex: hex.EncodeToString(machinePub),
+		AuthEpoch:     1,
+		IssuedAtMs:    nowMs,
+		ExpiresAtMs:   nowMs + 7*24*3600*1000,
+	}
+	freshEnv, err := SignEnvelope(freshCert, DomainDeviceCert, "auth-k1", authPriv)
+	if err != nil {
+		t.Fatalf("sign fresh cert: %v", err)
+	}
+
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "device-cert.json")
+	if err := persistFileAtomic0600(certPath, expiredEnv); err != nil {
+		t.Fatalf("seed expired cert: %v", err)
+	}
+
+	var dialAttempts atomic.Int32
+	connectedCh := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/edge/challenge":
+			_ = json.NewEncoder(w).Encode(ChallengeToken{
+				Body: ChallengeBody{
+					NonceHex:    "55552233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+					HostOrigin:  r.Host,
+					IssuedAtMs:  nowMs,
+					ExpiresAtMs: nowMs + 60_000,
+				},
+				MacHex: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+			})
+		case "/v1/control/ws":
+			attempt := dialAttempts.Add(1)
+			if attempt == 1 {
+				http.Error(w, "cert_expired", http.StatusUnauthorized)
+				// Simulate operator refreshing DeviceCert on disk after first 401.
+				_ = persistFileAtomic0600(certPath, freshEnv)
+				return
+			}
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			ctx := r.Context()
+			rawProj, _ := json.Marshal(map[string]any{"type": "projection", "envelope": projEnv})
+			_ = c.Write(ctx, websocket.MessageText, rawProj)
+			select {
+			case connectedCh <- struct{}{}:
+			default:
+			}
+			for {
+				typ, data, err := c.Read(ctx)
+				if err != nil {
+					return
+				}
+				if typ == websocket.MessageText && string(data) == "ping" {
+					_ = c.Write(ctx, websocket.MessageText, []byte("pong"))
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	cv, err := NewClientVerifier(rootPub, authPub, filepath.Join(dir, "mono.json"))
+	if err != nil {
+		t.Fatalf("cv: %v", err)
+	}
+	edge := &EdgeClient{BaseURL: srv.URL, DeviceCert: expiredEnv, ParsedCert: expiredCert, MachinePriv: machinePriv}
+	cc, err := NewControlClient(controlclient.Options{DiscoPublicKey: key.NewDisco().Public()}, ControlClientConfig{
+		Edge:                   edge,
+		Verifier:               cv,
+		DeviceCertPath:         certPath,
+		KeepaliveInterval:      2 * time.Second,
+		UnauthorizedMinBackoff: 120 * time.Millisecond,
+		UnauthorizedMaxBackoff: 300 * time.Millisecond,
+		NodePrivate:            key.NewNode(),
+	})
+	if err != nil {
+		t.Fatalf("cc: %v", err)
+	}
+	defer cc.Shutdown()
+
+	start := time.Now()
+	select {
+	case <-connectedCh:
+		if elapsed := time.Since(start); elapsed < 100*time.Millisecond {
+			t.Fatalf("expected 401 escalated backoff >= 120ms, reconnected too fast in %v", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("expected ControlClient to reload refreshed DeviceCert from disk and reconnect, attempts=%d", dialAttempts.Load())
+	}
+	if _, got := edge.Credentials(); got == nil || got.ExpiresAtMs != freshCert.ExpiresAtMs {
+		t.Fatalf("expected EdgeClient to hold reloaded fresh cert, got %+v", got)
+	}
+}
+
+func TestControlUnauthorizedBackoffEnforcesLkgLeaseExpiryMidSleep(t *testing.T) {
+	nowMs := uint64(time.Now().UnixMilli())
+	rootPub, authPub, authPriv, machinePub, machinePriv, certEnv, parsedCert := makeTestAuthorityAndDevice(
+		t, "dev-lkg-mid-401", nowMs-1000, nowMs+7*24*3600*1000,
+	)
+	projEnv := makeTestProjection(t, authPriv, 1, nowMs-1000, nowMs+24*3600*1000, "dev-lkg-mid-401", machinePub)
+
+	var attempts atomic.Int32
+	dropFirstConn := make(chan struct{})
+	unauthHitCh := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/edge/challenge":
+			_ = json.NewEncoder(w).Encode(ChallengeToken{
+				Body: ChallengeBody{
+					NonceHex:    "66662233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+					HostOrigin:  r.Host,
+					IssuedAtMs:  nowMs,
+					ExpiresAtMs: nowMs + 60_000,
+				},
+				MacHex: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+			})
+		case "/v1/control/ws":
+			if attempts.Add(1) == 1 {
+				c, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				rawProj, _ := json.Marshal(map[string]any{"type": "projection", "envelope": projEnv})
+				_ = c.Write(r.Context(), websocket.MessageText, rawProj)
+				select {
+				case <-dropFirstConn:
+				case <-r.Context().Done():
+				}
+				_ = c.Close(websocket.StatusGoingAway, "simulate disconnect")
+				return
+			}
+			// Subsequent reconnects fail with 401 -> enters 5-second unauthorized backoff!
+			http.Error(w, "cert_expired", http.StatusUnauthorized)
+			select {
+			case unauthHitCh <- struct{}{}:
+			default:
+			}
+		}
+	}))
+	defer srv.Close()
+
+	cv, err := NewClientVerifier(rootPub, authPub, filepath.Join(t.TempDir(), "mono.json"))
+	if err != nil {
+		t.Fatalf("cv: %v", err)
+	}
+	obs := &captureObserver{gotNM: make(chan *netmap.NetworkMap, 8), gotErr: make(chan error, 8)}
+	edge := &EdgeClient{BaseURL: srv.URL, DeviceCert: certEnv, ParsedCert: parsedCert, MachinePriv: machinePriv}
+	cc, err := NewControlClient(controlclient.Options{
+		DiscoPublicKey: key.NewDisco().Public(),
+		Observer:       obs,
+	}, ControlClientConfig{
+		Edge:                    edge,
+		Verifier:                cv,
+		KeepaliveInterval:       2 * time.Second,
+		UnauthorizedMinBackoff:  5 * time.Second,
+		UnauthorizedMaxBackoff:  5 * time.Second,
+		BackoffLkgCheckInterval: 40 * time.Millisecond,
+		NodePrivate:             key.NewNode(),
+	})
+	if err != nil {
+		t.Fatalf("cc: %v", err)
+	}
+	defer cc.Shutdown()
+
+	// Wait until the initial projection is applied, then drop connection so reconnect hits 401.
+	select {
+	case <-obs.gotNM:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("initial projection never applied")
+	}
+	close(dropFirstConn)
+
+	// Wait until the client enters the 5-second 401 backoff sleep.
+	select {
+	case <-unauthHitCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("client never reached 401 reconnect attempt")
+	}
+
+	// Simulate the LKG lease + degraded grace expiring mid-way through the 5s 401 backoff.
+	start := time.Now()
+	cv.mu.Lock()
+	cv.acceptedAt = time.Now().Add(-(40 * time.Hour))
+	cv.mu.Unlock()
+
+	select {
+	case err := <-obs.gotErr:
+		if err == nil {
+			t.Fatalf("expected non-nil fail-closed error")
+		}
+		if elapsed := time.Since(start); elapsed >= 1500*time.Millisecond {
+			t.Fatalf("LKG fail-closed eviction was delayed by 5s 401 backoff (took %v)", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected LKG fail-closed eviction to fire mid-401-backoff within 2s (attempts=%d)", attempts.Load())
+	}
+	if status := cv.LkgStatus(uint64(time.Now().UnixMilli()), time.Now()); status != LkgFailClosed {
+		t.Fatalf("expected LkgFailClosed, got %v", status)
+	}
+}

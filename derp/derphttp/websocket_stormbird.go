@@ -6,6 +6,7 @@
 package derphttp
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,8 +47,15 @@ var HookWebSocketRegionPolicy feature.Hook[func(regionID int, node *tailcfg.DERP
 var HookWebSocketAuthHeaders feature.Hook[func(ctx context.Context, regionID int, wsURL string) (http.Header, error)]
 
 // HookQuotaShed4029 is invoked when a Cloudflare DerpRegionDO closes a socket
-// with status code 4029 so the caller sheds the region and migrates to legacy DERP.
+// with status code 4029 or rejects upgrade with HTTP 429 so the caller sheds
+// the region and migrates to legacy DERP.
 var HookQuotaShed4029 feature.Hook[func(regionID int)]
+
+// HookQuotaShedRetryAfter is an optional duration-aware variant of
+// HookQuotaShed4029 conveying the server's Retry-After cooldown (e.g., until
+// UTC midnight on HTTP 429) when available. When set, it is invoked alongside
+// or instead of HookQuotaShed4029.
+var HookQuotaShedRetryAfter feature.Hook[func(regionID int, retryAfter time.Duration)]
 
 // HookWebSocketKeepalivePong is invoked when an Edge zero-wake TEXT "pong"
 // keepalive reply is observed on a Cloudflare DERP WebSocket.
@@ -128,13 +138,63 @@ func stormbirdWebsocketOptions(ctx context.Context, regionID int, wsURL string) 
 	return options, nil
 }
 
+const (
+	minQuotaShedRetryAfter = 60 * time.Second
+	maxQuotaShedRetryAfter = 24 * time.Hour
+)
+
+// synthFrameKeepAlive is the 5-byte DERP wire encoding of FrameKeepAlive
+// (FrameType 0x06, 0-byte payload). Synthesized at frame boundaries upon
+// receiving an authenticated Cloudflare Edge zero-wake TEXT "pong" so
+// derp.Client.Recv()'s 120s read deadline stays satisfied with 0 DO wakes.
+var synthFrameKeepAlive = []byte{0x06, 0, 0, 0, 0}
+
+func parseRetryAfterHeader(h http.Header) time.Duration {
+	if h == nil {
+		return 0
+	}
+	raw := strings.TrimSpace(h.Get("Retry-After"))
+	if raw == "" {
+		return 0
+	}
+	var d time.Duration
+	if secs, err := strconv.ParseInt(raw, 10, 64); err == nil && secs > 0 {
+		d = time.Duration(secs) * time.Second
+	} else if t, err := http.ParseTime(raw); err == nil {
+		d = time.Until(t)
+	}
+	if d <= 0 {
+		return 0
+	}
+	if d < minQuotaShedRetryAfter {
+		return minQuotaShedRetryAfter
+	}
+	if d > maxQuotaShedRetryAfter {
+		return maxQuotaShedRetryAfter
+	}
+	return d
+}
+
+func notifyQuotaShed(regionID int, retryAfter time.Duration) {
+	if fn, ok := HookQuotaShedRetryAfter.GetOk(); ok && fn != nil {
+		fn(regionID, retryAfter)
+		return
+	}
+	if fn, ok := HookQuotaShed4029.GetOk(); ok && fn != nil {
+		fn(regionID)
+	}
+}
+
 func dialStormbirdWebsocket(ctx context.Context, regionID int, wsURL string) (net.Conn, error) {
 	options, err := stormbirdWebsocketOptions(ctx, regionID, wsURL)
 	if err != nil {
 		return nil, err
 	}
-	c, _, err := websocket.Dial(ctx, wsURL, options)
+	c, resp, err := websocket.Dial(ctx, wsURL, options)
 	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+			notifyQuotaShed(regionID, parseRetryAfterHeader(resp.Header))
+		}
 		return nil, err
 	}
 	// DERP frames can reach 64 KiB + 37-byte header; allow bounded 128 KiB WS messages.
@@ -162,6 +222,7 @@ type derpWSConn struct {
 	readMu       sync.Mutex
 	reader       io.Reader
 	readerCancel context.CancelFunc
+	seenBinary   bool
 	eofed        bool
 
 	readDeadline  atomic.Int64 // unix nanos; 0 = none
@@ -246,9 +307,7 @@ func (nc *derpWSConn) maybeNotifyQuotaShed(err error) {
 		return
 	}
 	if websocket.CloseStatus(err) == WSCloseQuotaShed && nc.shedNotified.CompareAndSwap(false, true) {
-		if fn, ok := HookQuotaShed4029.GetOk(); ok && fn != nil {
-			fn(nc.regionID)
-		}
+		notifyQuotaShed(nc.regionID, 0)
 	}
 }
 
@@ -281,7 +340,7 @@ func (nc *derpWSConn) Read(p []byte) (int, error) {
 				return 0, err
 			}
 			if typ == websocket.MessageText {
-				// Consume bounded zero-wake Edge TEXT keepalive replies ("pong") silently.
+				// Consume bounded zero-wake Edge TEXT keepalive replies ("pong").
 				var buf [64]byte
 				n, _ := io.ReadFull(io.LimitReader(r, int64(len(buf))), buf[:])
 				_, _ = io.Copy(io.Discard, io.LimitReader(r, 1024))
@@ -294,11 +353,22 @@ func (nc *derpWSConn) Read(p []byte) (int, error) {
 					if fn, ok := HookWebSocketKeepalivePong.GetOk(); ok && fn != nil {
 						fn(nc.regionID)
 					}
+					// Only synthesize DERP FrameKeepAlive after the initial binary
+					// handshake frame has been seen, and stream via bytes.Reader so
+					// even callers with len(p) < 5 never corrupt frame boundaries.
+					if nc.seenBinary {
+						nc.reader = bytes.NewReader(synthFrameKeepAlive)
+						nc.readerCancel = nil
+					}
 				}
-				continue
+				if nc.reader == nil {
+					continue
+				}
+			} else {
+				nc.seenBinary = true
+				nc.reader = r
+				nc.readerCancel = cancel
 			}
-			nc.reader = r
-			nc.readerCancel = cancel
 		}
 		n, err := nc.reader.Read(p)
 		if errors.Is(err, io.EOF) {

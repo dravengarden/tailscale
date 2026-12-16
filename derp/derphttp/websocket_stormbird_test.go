@@ -6,6 +6,7 @@
 package derphttp
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -117,18 +118,28 @@ func TestStormbirdWebSocketKeepaliveAuthAnd4029Shed(t *testing.T) {
 	}
 
 	// Verify binary data passes cleanly while TEXT ping/pong keepalives run concurrently.
+	// Edge TEXT "pong" frames after the first binary frame synthesize 5-byte DERP
+	// FrameKeepAlive ([0x06, 0, 0, 0, 0]) so derp.Client.Recv()'s 120s deadline resets.
+	var sawSynthKeepAlive atomic.Int32
 	for i := 0; i < 4; i++ {
 		want := []byte("binary-derp-frame-payload")
 		if _, err := conn.Write(want); err != nil {
 			t.Fatalf("write binary %d: %v", i, err)
 		}
-		buf := make([]byte, len(want))
-		n, err := conn.Read(buf)
-		if err != nil {
-			t.Fatalf("read binary %d: %v", i, err)
-		}
-		if string(buf[:n]) != string(want) {
-			t.Fatalf("echo mismatch: got %q want %q", buf[:n], want)
+		for {
+			buf := make([]byte, len(want))
+			n, err := conn.Read(buf)
+			if err != nil {
+				t.Fatalf("read binary %d: %v", i, err)
+			}
+			if bytes.Equal(buf[:n], synthFrameKeepAlive) {
+				sawSynthKeepAlive.Add(1)
+				continue
+			}
+			if string(buf[:n]) != string(want) {
+				t.Fatalf("echo mismatch: got %q want %q", buf[:n], want)
+			}
+			break
 		}
 		time.Sleep(35 * time.Millisecond)
 	}
@@ -138,13 +149,103 @@ func TestStormbirdWebSocketKeepaliveAuthAnd4029Shed(t *testing.T) {
 
 	// Trigger 4029 shed from server and verify HookQuotaShed4029 fires cleanly.
 	close(close4029)
-	buf := make([]byte, 32)
-	_, err = conn.Read(buf)
-	if err == nil {
-		t.Fatalf("expected error after 4029 close")
+	for {
+		buf := make([]byte, 32)
+		n, err := conn.Read(buf)
+		if err != nil {
+			break
+		}
+		if bytes.Equal(buf[:n], synthFrameKeepAlive) {
+			sawSynthKeepAlive.Add(1)
+			continue
+		}
+		t.Fatalf("unexpected non-keepalive payload after 4029 close: %x", buf[:n])
 	}
 	if got := shedRegion.Load(); got != 901 {
 		t.Fatalf("HookQuotaShed4029 recorded region %d, want 901", got)
+	}
+	if sawSynthKeepAlive.Load() == 0 {
+		t.Fatalf("expected >= 1 synthesized DERP FrameKeepAlive from TEXT pong")
+	}
+}
+
+func TestStormbirdWebSocketHTTP429TriggersRetryAfterShedAndShortReadKeepAlive(t *testing.T) {
+	origInterval := WebSocketKeepaliveInterval.Swap(int64(20 * time.Millisecond))
+	origTimeout := WebSocketKeepaliveTimeout.Swap(int64(500 * time.Millisecond))
+	t.Cleanup(func() {
+		WebSocketKeepaliveInterval.Store(origInterval)
+		WebSocketKeepaliveTimeout.Store(origTimeout)
+		HookQuotaShedRetryAfter.SetForTest(nil)
+		HookQuotaShed4029.SetForTest(nil)
+	})
+
+	// 1. HTTP 429 on upgrade MUST notify HookQuotaShedRetryAfter with bounded Retry-After.
+	var gotRegion atomic.Int32
+	var gotRetry atomic.Int64
+	HookQuotaShedRetryAfter.SetForTest(func(regionID int, retryAfter time.Duration) {
+		gotRegion.Store(int32(regionID))
+		gotRetry.Store(int64(retryAfter))
+	})
+
+	srv429 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "3600")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv429.Close()
+
+	ws429 := "ws" + strings.TrimPrefix(srv429.URL, "http") + "/v1/derp/901/ws"
+	if _, err := dialStormbirdWebsocket(context.Background(), 901, ws429); err == nil {
+		t.Fatalf("expected error on HTTP 429 upgrade")
+	}
+	if gotRegion.Load() != 901 || time.Duration(gotRetry.Load()) != time.Hour {
+		t.Fatalf("unexpected 429 shed callback: region=%d retry=%v", gotRegion.Load(), time.Duration(gotRetry.Load()))
+	}
+
+	// 2. Synthesized FrameKeepAlive streams cleanly even with 2-byte reads (no framing corruption).
+	srvKA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"derp"}})
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		// Emit initial 1-byte binary frame (simulating handshake), then only TEXT pongs.
+		_ = c.Write(r.Context(), websocket.MessageBinary, []byte{0x01})
+		for {
+			typ, data, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			if typ == websocket.MessageText && string(data) == "ping" {
+				_ = c.Write(r.Context(), websocket.MessageText, []byte("pong"))
+			}
+		}
+	}))
+	defer srvKA.Close()
+
+	wsKA := "ws" + strings.TrimPrefix(srvKA.URL, "http") + "/v1/derp/901/ws"
+	conn, err := dialStormbirdWebsocket(context.Background(), 901, wsKA)
+	if err != nil {
+		t.Fatalf("dialStormbirdWebsocket: %v", err)
+	}
+	defer conn.Close()
+
+	first := make([]byte, 1)
+	if _, err := conn.Read(first); err != nil || first[0] != 0x01 {
+		t.Fatalf("initial binary read failed: first=%x err=%v", first, err)
+	}
+	// Read the 5-byte synthesized FrameKeepAlive in 2-byte chunks.
+	var assembled []byte
+	_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	for len(assembled) < len(synthFrameKeepAlive) {
+		chunk := make([]byte, 2)
+		n, err := conn.Read(chunk)
+		if err != nil {
+			t.Fatalf("short read of synthesized FrameKeepAlive failed: %v", err)
+		}
+		assembled = append(assembled, chunk[:n]...)
+	}
+	if !bytes.Equal(assembled, synthFrameKeepAlive) {
+		t.Fatalf("synthesized keepalive mismatch: got %x want %x", assembled, synthFrameKeepAlive)
 	}
 }
 
