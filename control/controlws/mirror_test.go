@@ -358,3 +358,97 @@ func TestMirrorAuthorityRetention(t *testing.T) {
 		t.Fatalf("authority transition: %d %v", len(files), err)
 	}
 }
+
+// TestRustRebase runs the Rust CLI and Worker state machine on either side
+// of the Go client. See README.md for the pinned integration test build.
+func TestRustRebase(t *testing.T) {
+	bin := os.Getenv("CONTROLWS_REBASE_TEST_BIN")
+	if bin == "" {
+		t.Skip("set CONTROLWS_REBASE_TEST_BIN to the Rust integration test executable")
+	}
+	dir := t.TempDir()
+	run := func() {
+		cmd := exec.Command(bin, "--exact", "rebase")
+		cmd.Env = append(os.Environ(), "CONTROLWS_REBASE_DIR="+dir)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+	}
+	read := func(name string) []byte {
+		b, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	worker := func(name string) controlServerMsg {
+		var e SignedEnvelope
+		if err := decodeStrictJSON(read(name), &e); err != nil {
+			t.Fatal(err)
+		}
+		return controlServerMsg{Type: "projection", Envelope: &e}
+	}
+	run()
+	old := worker("old")
+	var p SecurityProjection
+	if err := decodeStrictJSON(old.Envelope.Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	now := time.UnixMilli(int64(p.IssuedAtMs))
+	// Public deterministic fixture identities from tests/common/mod.rs.
+	seed := func(n byte) ed25519.PrivateKey { return ed25519.NewKeyFromSeed(bytes.Repeat([]byte{n}, 32)) }
+	client := func(id string, n byte, mirror string) *ControlClient {
+		d := activeDevice(&p, id)
+		cert := &DeviceCert{
+			Version: 1, StableID: id, Generation: d.Generation,
+			MachineKeyHex: d.MachineKeyHex, AuthEpoch: d.AuthEpoch,
+			IssuedAtMs: p.IssuedAtMs, ExpiresAtMs: p.IssuedAtMs + MaxEphemeralKeyCertTTLMs,
+		}
+		env, err := SignEnvelope(cert, DomainDeviceCert, "authority", seed(0x33))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := &cacheFixture{
+			path: filepath.Join(t.TempDir(), "floor"), root: seed(0x31), auth: seed(0x33),
+			edge: &EdgeClient{MachinePriv: seed(n), ParsedCert: cert, DeviceCert: env},
+		}
+		c := recoveryClient(t, f, RecoveryConfig{HawkID: "hawk", MirrorDir: mirror})
+		c.delivery.now = func() time.Time { return now }
+		deliver(t, c, old)
+		return c
+	}
+	hawk := client("hawk", 0x44, filepath.Join(dir, "mirror"))
+	clients := []*ControlClient{hawk, client("falcon", 0x45, "")}
+	now = now.Add(time.Hour)
+	for _, c := range clients {
+		if err := c.ImportRecovery(read("stale")); err != nil {
+			t.Fatal(err)
+		}
+		if c.handleServerMessage(encoded(t, worker("newer"))) {
+			t.Fatal("Worker rollback accepted")
+		}
+	}
+	files, err := hawk.MirrorSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := filepath.Join(dir, "snapshot")
+	if err := os.Mkdir(snapshot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, raw := range files {
+		if err := os.WriteFile(filepath.Join(snapshot, name), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run()
+	now = now.Add(time.Hour)
+	for _, c := range clients {
+		if err := c.ImportRecovery(read("fixed")); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.cfg.Verifier.ActiveProjection().PacketFilter[0].SrcIPs[0]; got != "100.64.0.4/32" {
+			t.Fatalf("wrong rebased policy: %s", got)
+		}
+	}
+}

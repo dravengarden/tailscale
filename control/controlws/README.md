@@ -36,10 +36,48 @@ After five minutes without a compatible Worker session, clients poll every
 A reachable Worker below the accepted epoch cannot replace policy. Its
 socket stays available for adoption broadcasts, but `Connected()` stays false
 and pongs do not suppress recovery. Watch for `control_worker_below_floor`.
-The operator must compare the latest signed authority state with the basis,
-include it alongside the mirror and archive, reissue (use `--rebase` when
-required), publish the correction and POST it to `/v1/admin/break-glass`.
-An accepted Worker broadcast, including the identical adopted bundle,
-resumes Worker control. Never lower the floor. Until correction, devices
-cannot enforce revocations they have not learned. If the lease lapses first,
-use file import.
+
+## When the Worker refuses a bundle
+
+Reconnect Hawk to the Worker and take a fresh `MirrorSnapshot()`. Hawk saves
+a below-floor projection from the Worker socket as a bare authority envelope
+if it passes the normal checks with only epoch/revision ordering removed.
+This leaves the live lease, map, peer keys and session unchanged. Publication,
+poll and import cannot supply this historical state. Check the snapshot for
+the Worker's expected epoch and revision before signing. If the projection
+is missing, check mirror errors, clock and security floors and obtain a fresh
+Worker projection. A restart cannot recover a write that failed.
+
+The mirror keeps the latest 32 entries by epoch, revision and issue time,
+plus the highest authority revision (latest issue on ties) in the current
+epoch and the most recent earlier authority epoch, even across skipped
+epochs. The former records delegation use and the latter supplies the
+recovery basis. The snapshot contains at most **34 files**, each at most
+8 MiB. Allow space for one additional file during atomic replacement.
+A snapshot fails if it lacks the durable floor or a required authority
+state observed by this process.
+
+Use the snapshot as `--state` with the original `--bundles` archive including
+its private basis records. Run `issue` again, adding `--rebase` when requested.
+Publish the correction and POST it to `/v1/admin/break-glass`. An accepted
+Worker broadcast, including the identical adopted bundle, resumes Worker
+control. Never lower the floor. Until correction, devices cannot enforce
+revocations they have not learned. If the lease lapses first, use file import.
+
+## Reproduce the Rust interoperability tests
+
+From the Go repository root, set `STORMBIRD` to the recovery repository.
+The Rust test uses its CLI with a test clock, synthetic keys and the
+Worker's adoption rules. Only the temporary archive receives a test driver.
+
+```bash
+set -eu
+d=$(mktemp -d)
+git -C "$STORMBIRD" archive 5b81aabc28980f7441a91771b67b680462446637 | tar -x -C "$d"
+cp control/controlws/testdata/controlws_rebase.rs "$d/crates/tailnet-recovery/tests/"
+export CARGO_BUILD_JOBS=4 CARGO_TARGET_DIR="$d/target" CARGO_BUILD_BUILD_DIR="$d/target"
+(cd "$d" && cargo test --locked -p tailnet-recovery --test controlws_rebase --no-run)
+export CONTROLWS_REBASE_TEST_BIN=$(find "$d/target/debug/deps" -name 'controlws_rebase-*' -type f -perm -100)
+export TAILNET_RECOVERY_TEST_BIN="$d/target/debug/tailnet-recovery"
+GOMAXPROCS=4 go test -p 4 -race -count=1 -run 'TestRustRebase|TestMirror' ./control/controlws
+```
