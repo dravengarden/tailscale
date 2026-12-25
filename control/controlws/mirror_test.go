@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -280,7 +281,6 @@ func TestMirrorWorkerRollback(t *testing.T) {
 			p.NotAfterMs = f.now - MaxClockSkewMs - 1
 		},
 		func(p *SecurityProjection) { p.Version = 2 },
-		func(p *SecurityProjection) { p.MinAuthEpochs = nil },
 		func(p *SecurityProjection) { p.PolicyRevision = 1 << 53 },
 		func(p *SecurityProjection) { p.TrustEpoch, p.PolicyRevision = 3, 10 },
 	} {
@@ -424,6 +424,9 @@ func TestRustRebase(t *testing.T) {
 		if err := c.ImportRecovery(read("stale")); err != nil {
 			t.Fatal(err)
 		}
+		if !slices.Contains(c.cfg.Verifier.ActiveProjection().RevokedStableIDs, "phone") {
+			t.Fatal("stale bundle lost the recovery revocation")
+		}
 		if c.handleServerMessage(encoded(t, worker("newer"))) {
 			t.Fatal("Worker rollback accepted")
 		}
@@ -446,6 +449,9 @@ func TestRustRebase(t *testing.T) {
 	for _, c := range clients {
 		if err := c.ImportRecovery(read("fixed")); err != nil {
 			t.Fatal(err)
+		}
+		if !slices.Contains(c.cfg.Verifier.ActiveProjection().RevokedStableIDs, "phone") {
+			t.Fatal("fixed bundle lost the recovery revocation")
 		}
 		if got := c.cfg.Verifier.ActiveProjection().PacketFilter[0].SrcIPs[0]; got != "100.64.0.4/32" {
 			t.Fatalf("wrong rebased policy: %s", got)

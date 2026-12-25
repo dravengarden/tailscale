@@ -465,6 +465,13 @@ func persistBytesAtomic0600(path string, data []byte) error {
 	if err != nil {
 		return fmt.Errorf("open parent dir for fsync: %w", err)
 	}
+	return syncAndCloseDir(d)
+}
+
+func syncAndCloseDir(d interface {
+	Sync() error
+	Close() error
+}) error {
 	syncErr := d.Sync()
 	closeErr := d.Close()
 	if syncErr != nil && !isDirSyncUnsupported(syncErr) {

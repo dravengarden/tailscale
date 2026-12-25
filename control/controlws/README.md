@@ -41,11 +41,13 @@ and pongs do not suppress recovery. Watch for `control_worker_below_floor`.
 
 Reconnect Hawk to the Worker and take a fresh `MirrorSnapshot()`. Hawk saves
 a below-floor projection from the Worker socket as a bare authority envelope
-if it passes the normal checks with only epoch/revision ordering removed.
+after checking the authority signature, format and time. Hawk's local
+revocations and minimum auth epochs do not filter this historical copy.
+The signer combines those floors across the mirror and bundle archive.
 This leaves the live lease, map, peer keys and session unchanged. Publication,
 poll and import cannot supply this historical state. Check the snapshot for
 the Worker's expected epoch and revision before signing. If the projection
-is missing, check mirror errors, clock and security floors and obtain a fresh
+is missing, check mirror errors, clock and signature and obtain a fresh
 Worker projection. A restart cannot recover a write that failed.
 
 The mirror keeps the latest 32 entries by epoch, revision and issue time,

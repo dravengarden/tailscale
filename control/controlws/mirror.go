@@ -117,8 +117,9 @@ func (c *ControlClient) mirrorActive() {
 }
 
 // mirrorWorkerRollback runs only on the Worker socket under applyMu. Retry
-// without the ordering floor on an isolated verifier. Keep the clock and
-// security floors, and supply no delegation, so only the authority can sign.
+// on an isolated verifier with the local clock floor but no policy floors.
+// The Worker cannot know recovery-only revocations. The signer unions them
+// at rebase. Supply no delegation, so only the authority can sign.
 // Even a failed disk write must leave the live session untouched.
 func (c *ControlClient) mirrorWorkerRollback(env *SignedEnvelope, now time.Time) bool {
 	if c.cfg.Recovery == nil || c.cfg.Recovery.MirrorDir == "" {
@@ -128,7 +129,7 @@ func (c *ControlClient) mirrorWorkerRollback(env *SignedEnvelope, now time.Time)
 	_, floor := cv.signedState()
 	tmp := ClientVerifier{
 		trackRecovery: true, authorityPub: cv.authorityPub,
-		monotonic: MonotonicStore{LastVerifiedServerMs: floor.LastVerifiedServerMs, Recovery: floor.Recovery},
+		monotonic: MonotonicStore{LastVerifiedServerMs: floor.LastVerifiedServerMs},
 	}
 	p, err := tmp.VerifyAndCommitProjection(env, nil, uint64(now.UnixMilli()), now)
 	if err != nil || p.TrustEpoch > floor.TrustEpoch ||
@@ -283,8 +284,7 @@ func (c *ControlClient) pruneMirror(obsolete []string) error {
 	if err != nil {
 		return err
 	}
-	defer d.Close()
-	return d.Sync()
+	return syncAndCloseDir(d)
 }
 
 func (c *ControlClient) checkMirrorEntry(name string) ([]byte, recoveryBundle, error) {

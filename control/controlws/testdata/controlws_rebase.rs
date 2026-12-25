@@ -14,7 +14,7 @@ fn rebase() {
     let newer = worker.update_policy("100.64.0.4/32", NOW + 1);
     let hawk = Hawk::new(&delegations(2, 3, NOW));
     hawk.mirror("old", &old);
-    let stale = hawk.issue(NOW + HOUR, &[]);
+    let stale = hawk.issue(NOW + HOUR, &["--revoke", "phone"]);
     assert_eq!(
         worker.adopt(&stale, NOW + HOUR),
         Err(ControlError::RecoveryConflict("packet_filter".into()))
@@ -36,6 +36,14 @@ fn rebase() {
     assert_eq!(refused.code, 1, "{}", refused.log);
     assert!(refused.log.contains("--rebase"), "{}", refused.log);
     let fixed = hawk.issue(NOW + 2 * HOUR, &["--rebase"]);
+    assert!(
+        fixed
+            .projection
+            .payload
+            .revoked_stable_ids
+            .iter()
+            .any(|id| id == "phone")
+    );
     worker.adopt(&fixed, NOW + 2 * HOUR).unwrap();
     assert_eq!(worker.state.packet_filter, newer.payload.packet_filter);
     fs::write(dir.join("fixed"), serde_json::to_vec(&fixed).unwrap()).unwrap();
