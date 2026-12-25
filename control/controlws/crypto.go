@@ -301,6 +301,9 @@ func (cv *ClientVerifier) verifyProjectionLocked(env, recoveryDelegation *Signed
 	} else {
 		recoveryDelegation = nil
 	}
+	if cv.trackRecovery && !isNewerFreshness && (cv.activeEnvelope == nil || !bytes.Equal(cv.activeEnvelope.Payload, env.Payload)) {
+		return nil, ErrRollbackRejected
+	}
 	// Authority adoption can retire a recovery key without renewing the
 	// signed lease. Preserve the old monotonic anchor on such transitions.
 	if !isNewerFreshness && next.ActiveRecoveryKeyID == cv.monotonic.ActiveRecoveryKeyID &&
@@ -309,9 +312,6 @@ func (cv *ClientVerifier) verifyProjectionLocked(env, recoveryDelegation *Signed
 		return &cp, nil
 	}
 	if cv.trackRecovery {
-		if !isNewerFreshness && !bytes.Equal(cv.activeEnvelope.Payload, env.Payload) {
-			return nil, ErrRollbackRejected
-		}
 		next.Recovery = &recoveryFloor{Signature: env.SignatureHex, Revoked: p.RevokedStableIDs, MinAuthEpochs: p.MinAuthEpochs}
 	}
 	if !restoring && cv.storePath != "" {

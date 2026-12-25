@@ -309,10 +309,12 @@ func (c *ControlClient) SetPaused(paused bool) {
 	c.paused = paused
 	conn := c.activeConn
 	c.mu.Unlock()
+	// LocalBackend can pause us while holding its own lock. Never wait
+	// for applyMu here: a concurrent commit may be notifying that backend.
 	if paused && c.delivery != nil {
-		c.applyMu.Lock()
-		c.checkListenerLocked()
-		c.applyMu.Unlock()
+		if srv := c.delivery.server.Load(); srv != nil {
+			srv.Close()
+		}
 	}
 	if paused && conn != nil {
 		_ = conn.Close(websocket.StatusNormalClosure, "paused")
@@ -996,6 +998,10 @@ func (c *ControlClient) handleServerMessage(data []byte) bool {
 			}
 		}
 		if err != nil {
+			if c.delivery != nil && errors.Is(err, ErrRollbackRejected) && c.cfg.Telemetry != nil {
+				_, floor := c.cfg.Verifier.signedState()
+				c.cfg.Telemetry.emitJSONL("control_worker_below_floor", map[string]any{"epoch": floor.TrustEpoch, "revision": floor.PolicyRevision})
+			}
 			c.logf("controlws: rejected projection: %v", err)
 			return false
 		}
@@ -1111,7 +1117,7 @@ func (c *ControlClient) pruneAndRebuildLocked(proj *SecurityProjection) {
 	c.mu.Lock()
 	for id, rt := range c.verifiedPeers {
 		ident, ok := activeByID[id]
-		if !ok || rt.Generation != ident.gen || rt.MachineKeyHex != ident.machineKeyHex {
+		if !ok || rt.Generation != ident.gen || rt.MachineKeyHex != ident.machineKeyHex || (c.delivery != nil && rt.expiresAtMs <= uint64(c.now().UnixMilli())) {
 			delete(c.verifiedPeers, id)
 		}
 	}

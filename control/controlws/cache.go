@@ -184,7 +184,7 @@ func (cv *ClientVerifier) loadCache(self *DeviceCert, now time.Time, telemetry *
 		telemetry.cachePeersSkipped.Add(uint64(skipped))
 		telemetry.emitJSONL("control_cache_peers_skipped", map[string]any{"count": skipped})
 	}
-	if cv.trackRecovery && cv.monotonic.Recovery == nil {
+	if cv.trackRecovery && (cv.monotonic.Recovery == nil || cv.monotonic.Recovery.Signature != file.Projection.SignatureHex) {
 		next := cv.monotonic
 		next.Recovery = tmp.monotonic.Recovery
 		if err := persistFileAtomic0600(cv.storePath, next); err != nil {

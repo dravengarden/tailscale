@@ -149,6 +149,11 @@ func (c *ControlClient) pollHawk(ctx context.Context, addr netip.AddrPort) error
 	// No proxy, redirect, compression, automatic retry or host-network dial.
 	tr := &http.Transport{DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 8 << 10,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			// net/http may detach the dial from the request deadline.
+			ctx, cancel := context.WithTimeout(ctx, recoveryTimeout)
+			defer cancel()
+			stop := context.AfterFunc(c.ctx, cancel)
+			defer stop()
 			return c.cfg.Recovery.DialContext(ctx, addr)
 		}}
 	defer tr.CloseIdleConnections()

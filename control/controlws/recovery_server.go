@@ -58,7 +58,7 @@ func (c *ControlClient) ServeRecovery(ln net.Listener) error {
 	}
 	addr, err := netip.ParseAddrPort(ln.Addr().String())
 	c.applyMu.Lock()
-	if err != nil || !c.canServe(addr, c.now()) || c.delivery.server != nil {
+	if err != nil || !c.canServe(addr, c.now()) || c.delivery.server.Load() != nil {
 		c.applyMu.Unlock()
 		ln.Close()
 		return ErrRecoveryDisabled
@@ -67,15 +67,16 @@ func (c *ControlClient) ServeRecovery(ln net.Listener) error {
 	s := &http.Server{Handler: h, ReadTimeout: recoveryTimeout, WriteTimeout: recoveryTimeout,
 		MaxHeaderBytes: 8 << 10, DisableGeneralOptionsHandler: true}
 	s.SetKeepAlivesEnabled(false)
-	c.delivery.server = s
+	c.delivery.server.Store(s)
 	c.delivery.local = addr
+	c.checkListenerLocked()
 	c.applyMu.Unlock()
 	stop := context.AfterFunc(c.ctx, func() { s.Close() })
 	err = s.Serve(netutil.LimitListener(ln, 8))
 	stop()
 	s.Close()
 	c.applyMu.Lock()
-	c.delivery.server = nil
+	c.delivery.server.Store(nil)
 	c.applyMu.Unlock()
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
@@ -85,8 +86,10 @@ func (c *ControlClient) ServeRecovery(ln net.Listener) error {
 
 func (c *ControlClient) checkListenerLocked() {
 	d := c.delivery
-	if d != nil && d.server != nil && !c.canServe(d.local, c.now()) {
-		d.server.Close()
+	if d != nil {
+		if s := d.server.Load(); s != nil && !c.canServe(d.local, c.now()) {
+			s.Close()
+		}
 	}
 }
 

@@ -202,9 +202,12 @@ func (c *ControlClient) checkMirrorEntry(name string) ([]byte, recoveryBundle, e
 		return nil, b, err
 	}
 	cv := c.cfg.Verifier
-	tmp := ClientVerifier{offlineRootPub: cv.offlineRootPub, authorityPub: cv.authorityPub}
+	tmp := ClientVerifier{trackRecovery: true, offlineRootPub: cv.offlineRootPub, authorityPub: cv.authorityPub}
 	if _, err := tmp.VerifyAndCommitProjection(b.Projection, b.Delegation, p.IssuedAtMs, time.Time{}); err != nil {
 		return nil, b, err
+	}
+	if b.Delegation != nil && tmp.delegation == nil {
+		return nil, b, ErrInvalidSignature
 	}
 	return raw, b, nil
 }

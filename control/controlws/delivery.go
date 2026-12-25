@@ -13,6 +13,7 @@ import (
 	"maps"
 	"net/http"
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/tailscale/types/key"
@@ -23,7 +24,7 @@ const maxUpload = 16 << 10
 // deliveryState is protected by applyMu. The self certificate is shared with
 // the Worker writer under certMu so the two transports cannot fork key_seq.
 type deliveryState struct {
-	server     *http.Server
+	server     atomic.Pointer[http.Server]
 	local      netip.AddrPort
 	now        func() time.Time
 	lastWorker time.Time

@@ -24,6 +24,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/types/netmap"
 )
 
 func encoded(t *testing.T, v any) []byte {
@@ -329,5 +330,58 @@ func TestWorkerSocketBelowRecoveryFloor(t *testing.T) {
 	wait()
 	if !c.Connected() || c.cfg.Verifier.ActiveProjection().PolicyRevision != 3 {
 		t.Fatal("Worker adoption did not restore control")
+	}
+}
+
+func TestRecoveryListenerBoundary(t *testing.T) {
+	f := newCacheFixture(t)
+	c := recoveryClient(t, f, RecoveryConfig{HawkID: "self", Port: 8723})
+	deliver(t, c, authorityMessage(t, f))
+	for _, bind := range []string{"0.0.0.0:8723", "127.0.0.1:8723", "100.64.10.2:8723", "100.64.10.1:8724"} {
+		ln := &invalidListener{addr: net.TCPAddrFromAddrPort(netip.MustParseAddrPort(bind))}
+		if err := c.ServeRecovery(ln); !errors.Is(err, ErrRecoveryDisabled) || !ln.closed {
+			t.Fatalf("accepted %s: %v", bind, err)
+		}
+	}
+	// Pausing from inside a synchronous NetMap observer must not wait on
+	// the same commit lock that made the callback.
+	c.cfg.OnNetMap = func(*netmap.NetworkMap) { c.SetPaused(true) }
+	f.proj.PolicyRevision++
+	deliver(t, c, authorityMessage(t, f))
+	if _, err := c.ExportRuntime(); err == nil {
+		t.Fatal("paused client exported key")
+	}
+}
+
+type invalidListener struct {
+	addr   net.Addr
+	closed bool
+}
+
+func (l *invalidListener) Addr() net.Addr            { return l.addr }
+func (l *invalidListener) Accept() (net.Conn, error) { panic("unexpected accept") }
+func (l *invalidListener) Close() error              { l.closed = true; return nil }
+
+func TestBundleDoesNotRenewPeerKeys(t *testing.T) {
+	f := newCacheFixture(t)
+	c := recoveryClient(t, f, RecoveryConfig{HawkID: "peer"})
+	now := time.UnixMilli(int64(f.now))
+	c.delivery.now = func() time.Time { return now }
+	deliver(t, c, authorityMessage(t, f))
+	deliver(t, c, controlServerMsg{Type: "runtime_update", Runtime: &f.rt})
+	_, priv, _ := ed25519.GenerateKey(nil)
+	p := f.proj
+	p.TrustEpoch++
+	for range 3 {
+		p.PolicyRevision++
+		p.IssuedAtMs = uint64(now.UnixMilli())
+		p.NotAfterMs = p.IssuedAtMs + MaxEphemeralKeyCertTTLMs
+		if err := c.ImportRecovery(encoded(t, signRecovery(t, f, p, priv))); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(12 * time.Hour)
+	}
+	if nm := c.LastNetMap(); nm == nil || len(nm.Peers) != 0 {
+		t.Fatal("bundle extended peer key lease")
 	}
 }
