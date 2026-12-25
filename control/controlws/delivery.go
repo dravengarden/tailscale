@@ -174,7 +174,11 @@ func (c *ControlClient) importLocked(raw []byte, want string) error {
 	if msg.Runtime != nil {
 		msg.Runtimes = []*NodeRuntime{msg.Runtime}
 	}
-	return c.applyRuntimes(msg.Runtimes, now, false)
+	source := runtimeImport
+	if want == "runtime_snapshot" {
+		source = runtimePoll
+	}
+	return c.applyRuntimes(msg.Runtimes, now, source)
 }
 
 func sameEnvelope(a, b *SignedEnvelope) bool {
@@ -223,17 +227,26 @@ func (c *ControlClient) applyProjection(msg controlServerMsg, now time.Time, wor
 	return nil
 }
 
+type runtimeSource uint8
+
+const (
+	runtimeWorker runtimeSource = iota
+	runtimeImport
+	runtimePoll
+	runtimeUpload
+)
+
 // Stage offline snapshots before the normal commit path. Do not let an
 // invalid later item advance earlier peers' floors. Only Worker messages
 // can change unsigned endpoint hints.
-func (c *ControlClient) applyRuntimes(rts []*NodeRuntime, now time.Time, worker bool) error {
+func (c *ControlClient) applyRuntimes(rts []*NodeRuntime, now time.Time, source runtimeSource) error {
 	ms := uint64(now.UnixMilli())
 	cv := c.cfg.Verifier
 	p := cv.ActiveProjection()
 	if p == nil || c.enforceLeaseLocked(ms, now) != LkgActive {
 		return ErrStaleOrClockSkew
 	}
-	if !worker {
+	if source != runtimeWorker {
 		_, self := c.cfg.Edge.Credentials()
 		if len(rts) > len(p.Devices) {
 			return ErrInvalidEphemeralCert
@@ -243,12 +256,26 @@ func (c *ControlClient) applyRuntimes(rts []*NodeRuntime, now time.Time, worker 
 		cv.mu.Unlock()
 		seen := make(map[string]bool, len(rts))
 		for i, rt := range rts {
-			if rt == nil || rt.StableID == self.StableID || seen[rt.StableID] {
+			if rt == nil || rt.EphemeralKeyCert == nil || rt.StableID == "" || rt.StableID == self.StableID || seen[rt.StableID] {
 				return ErrInvalidEphemeralCert
 			}
 			seen[rt.StableID] = true
+			var cert EphemeralKeyCert
+			if decodeStrictJSON(rt.EphemeralKeyCert.Payload, &cert) != nil || cert.Version != 1 || cert.StableID != rt.StableID {
+				return ErrInvalidEphemeralCert
+			}
+			// Leave enough life for clients on different clocks to poll.
+			if source == runtimeUpload && (cert.IssuedAtMs > ms+5000 || cert.ExpiresAtMs < ms+MaxClockSkewMs) {
+				return ErrInvalidEphemeralCert
+			}
 			clean := &NodeRuntime{StableID: rt.StableID, EphemeralKeyCert: rt.EphemeralKeyCert}
 			if _, err := tmp.VerifyPeerRuntime(activeDevice(p, rt.StableID), clean, ms); err != nil {
+				// A polled peer can be stale, unknown or invalid locally.
+				// Never let it suppress renewals of unrelated identities.
+				if source == runtimePoll {
+					rts[i] = nil
+					continue
+				}
 				return err
 			}
 			c.mu.Lock()
@@ -274,7 +301,7 @@ func (c *ControlClient) applyRuntimes(rts []*NodeRuntime, now time.Time, worker 
 		}
 		if c.ingestPeerRuntime(p, rt, ms) {
 			changed = true
-		} else if !worker {
+		} else if source != runtimeWorker {
 			result = errors.New("controlws: peer commit failed")
 		}
 	}

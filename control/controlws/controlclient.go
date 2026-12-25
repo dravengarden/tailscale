@@ -1020,7 +1020,7 @@ func (c *ControlClient) handleServerMessage(data []byte) bool {
 			}
 			c.delivery.lastWorker = now
 		}
-		_ = c.applyRuntimes(msg.Runtimes, now, true)
+		_ = c.applyRuntimes(msg.Runtimes, now, runtimeWorker)
 	case "device_cert":
 		if msg.Envelope == nil {
 			return false

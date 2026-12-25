@@ -217,7 +217,7 @@ func (h *recoveryHandler) respond(remote netip.Addr, id, path string, raw []byte
 		if e != nil || msg.Type != "runtime_update" || msg.Runtime.StableID != id {
 			return nil, http.StatusBadRequest
 		}
-		if e := c.applyRuntimes([]*NodeRuntime{msg.Runtime}, c.now(), false); e != nil {
+		if e := c.applyRuntimes([]*NodeRuntime{msg.Runtime}, c.now(), runtimeUpload); e != nil {
 			return nil, http.StatusBadRequest
 		}
 		return nil, http.StatusNoContent
