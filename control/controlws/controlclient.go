@@ -136,7 +136,7 @@ type ControlClient struct {
 	closed             bool
 	lkgFailedClosed    bool
 	sessionReady       bool
-	sessionBelowFloor  bool // scoped to activeConn
+	sessionBelowFloor  bool // Worker projection refused; scoped to activeConn
 	awaitingSnapshot   bool // survives reconnect until the new initial list is processed
 	activeConn         *websocket.Conn
 	activeWriteMu      sync.Mutex
@@ -1032,7 +1032,9 @@ func (c *ControlClient) handleServerMessageLocked(data []byte) bool {
 			if !mirrored {
 				c.sessionReady = err == nil && c.activeConn != nil && !c.sessionBelowFloor
 			}
-			if errors.Is(err, ErrRollbackRejected) && c.activeConn != nil && !c.sessionReady {
+			// Whatever the reason, for example an expired projection after a
+			// long outage, this session now drops the Worker's only list.
+			if err != nil && c.activeConn != nil && !c.sessionReady {
 				c.sessionBelowFloor = true
 				c.awaitingSnapshot = true
 			}

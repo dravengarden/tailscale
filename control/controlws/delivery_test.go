@@ -18,6 +18,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -395,6 +396,47 @@ func TestWorkerSocketBelowRecoveryFloor(t *testing.T) {
 	wait(2, false, 2)
 	proceed <- struct{}{}
 	wait(3, true, 2)
+}
+
+// After a long outage the Worker can start with an expired projection. The
+// client drops the peer list that follows it and must ask for a new one.
+func TestRefusedInitialProjectionRefreshesPeers(t *testing.T) {
+	for _, issue := range []string{"expired", "signature"} {
+		t.Run(issue, func(t *testing.T) {
+			f := newCacheFixture(t)
+			now := int64(f.now)
+			c := recoveryClient(t, f, RecoveryConfig{HawkID: "peer"})
+			c.delivery.now = func() time.Time { return time.UnixMilli(now) }
+			bad := authorityMessage(t, f)
+			switch issue {
+			case "expired":
+				now = int64(f.proj.NotAfterMs + MaxClockSkewMs + 1000)
+			case "signature":
+				env := *bad.Envelope
+				env.SignatureHex = strings.Repeat("00", ed25519.SignatureSize)
+				bad.Envelope = &env
+			}
+			c.mu.Lock()
+			c.activeConn = new(websocket.Conn)
+			c.mu.Unlock()
+			defer func() {
+				c.mu.Lock()
+				c.activeConn = nil
+				c.mu.Unlock()
+			}()
+			if ok, refresh := c.handleWorkerMessage(encoded(t, bad)); ok || refresh {
+				t.Fatalf("refused projection: accepted %v, refresh %v", ok, refresh)
+			}
+			c.handleWorkerMessage(encoded(t, controlServerMsg{Type: "runtime_snapshot", Runtimes: []*NodeRuntime{&f.rt}}))
+			ttl := f.proj.NotAfterMs - f.proj.IssuedAtMs
+			f.proj.PolicyRevision++
+			f.proj.IssuedAtMs, f.proj.NotAfterMs = uint64(now), uint64(now)+ttl
+			ok, refresh := c.handleWorkerMessage(encoded(t, authorityMessage(t, f)))
+			if !ok || !refresh || c.Connected() {
+				t.Fatalf("renewed projection: accepted %v, refresh %v, connected %v", ok, refresh, c.Connected())
+			}
+		})
+	}
 }
 
 func TestRecoveryListenerBoundary(t *testing.T) {
