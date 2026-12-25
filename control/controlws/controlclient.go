@@ -1325,13 +1325,18 @@ func NewDerpTokenProvider(edge *EdgeClient, nodePub key.NodePublic, ttl time.Dur
 // AuthHeaders returns an `http.Header` carrying a fresh `X-Stormbird-Derp-Token`
 // suitable for passing directly to `derphttp.HookWebSocketAuthHeaders`.
 func (p *DerpTokenProvider) AuthHeaders(ctx context.Context, regionID int, _ string) (http.Header, error) {
-	now := time.Now()
+	// The relay checks the token against real time. Strip the monotonic
+	// reading, which stands still while the device sleeps.
+	now := time.Now().Round(0)
 	p.mu.Lock()
-	if entry, ok := p.cache[regionID]; ok && now.Add(45*time.Second).Before(entry.expiresAt) {
-		p.mu.Unlock()
-		hdr := http.Header{}
-		hdr.Set("X-Stormbird-Derp-Token", entry.b64)
-		return hdr, nil
+	if entry, ok := p.cache[regionID]; ok {
+		// More than a full lifetime left means that the clock was set back.
+		if left := entry.expiresAt.Sub(now); left > 45*time.Second && left <= p.ttl {
+			p.mu.Unlock()
+			hdr := http.Header{}
+			hdr.Set("X-Stormbird-Derp-Token", entry.b64)
+			return hdr, nil
+		}
 	}
 	p.mu.Unlock()
 
