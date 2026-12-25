@@ -124,6 +124,8 @@ type ControlClient struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
+	delivery           *deliveryState
+	certMu             sync.Mutex
 	applyMu            sync.Mutex // serializes control, recovery and cache commits
 	mu                 sync.Mutex
 	started            bool
@@ -262,6 +264,9 @@ func NewControlClient(opts controlclient.Options, cfg ControlClientConfig) (*Con
 		maintNotifyCh:           make(chan struct{}, 1),
 		unpauseNotifyCh:         make(chan struct{}, 1),
 	}
+	if cfg.Recovery != nil {
+		c.delivery = &deliveryState{now: time.Now, lastWorker: time.Now()}
+	}
 	if !opts.SkipStartForTests {
 		c.Start()
 	}
@@ -304,6 +309,11 @@ func (c *ControlClient) SetPaused(paused bool) {
 	c.paused = paused
 	conn := c.activeConn
 	c.mu.Unlock()
+	if paused && c.delivery != nil {
+		c.applyMu.Lock()
+		c.checkListenerLocked()
+		c.applyMu.Unlock()
+	}
 	if paused && conn != nil {
 		_ = conn.Close(websocket.StatusNormalClosure, "paused")
 	}
@@ -465,6 +475,10 @@ func (c *ControlClient) runLoop() {
 		if first {
 			first = false
 			c.restoreCache()
+			if c.delivery != nil {
+				stop := c.startRecovery()
+				defer stop()
+			}
 			continue
 		}
 		sessionStart := time.Now()
@@ -650,7 +664,7 @@ func (c *ControlClient) runOneSession() (bool, error) {
 		return false, fmt.Errorf("initial runtime_update: %w", err)
 	}
 	c.mu.Lock()
-	if c.activeConn == conn {
+	if c.activeConn == conn && c.delivery == nil {
 		c.sessionReady = true
 	}
 	c.mu.Unlock()
@@ -763,6 +777,7 @@ func (c *ControlClient) runOneSession() (bool, error) {
 			continue
 		}
 		if string(data) == "pong" {
+			c.workerPong()
 			select {
 			case pongCh <- struct{}{}:
 			default:
@@ -795,7 +810,16 @@ func (c *ControlClient) sendControlTextJSON(ctx context.Context, conn *websocket
 }
 
 func (c *ControlClient) enforceLkgLease(wallNowMs uint64, monoNow time.Time) LkgStatus {
+	c.applyMu.Lock()
+	defer c.applyMu.Unlock()
+	return c.enforceLeaseLocked(wallNowMs, monoNow)
+}
+
+func (c *ControlClient) enforceLeaseLocked(wallNowMs uint64, monoNow time.Time) LkgStatus {
 	status := c.cfg.Verifier.LkgStatus(wallNowMs, monoNow)
+	if status != LkgActive {
+		c.checkListenerLocked()
+	}
 	if status != LkgFailClosed {
 		return status
 	}
@@ -912,28 +936,13 @@ func (c *ControlClient) sendRuntimeUpdate(ctx context.Context, conn *websocket.C
 	}
 	c.mu.Unlock()
 
-	seq, err := c.cfg.Verifier.NextSelfKeySeq(cert.StableID, cert.Generation)
-	if err != nil {
-		return fmt.Errorf("allocate monotonic key_seq: %w", err)
-	}
-
 	eps := make([]string, 0, len(selfEps))
 	for _, ap := range selfEps {
 		eps = append(eps, ap.String())
 	}
 
-	nowMs := uint64(time.Now().UnixMilli())
-	keyCert, err := SignEphemeralKeyCert(
-		c.cfg.Edge.MachinePriv,
-		fmt.Sprintf("%s-gen-%d", cert.StableID, cert.Generation),
-		cert.StableID,
-		cert.Generation,
-		nodePub,
-		discoPub,
-		seq,
-		nowMs,
-		MaxEphemeralKeyCertTTLMs,
-	)
+	nowMs := uint64(c.now().UnixMilli())
+	keyCert, err := c.signRuntime(cert, nodePub, discoPub, nowMs, true)
 	if err != nil {
 		return err
 	}
@@ -966,48 +975,45 @@ func (c *ControlClient) sendRuntimeUpdate(ctx context.Context, conn *websocket.C
 func (c *ControlClient) handleServerMessage(data []byte) bool {
 	c.applyMu.Lock()
 	defer c.applyMu.Unlock()
+	if c.delivery != nil && !c.usable() {
+		return false
+	}
 	var msg controlServerMsg
 	if err := json.Unmarshal(data, &msg); err != nil {
 		c.logf("controlws: ignoring malformed server message: %v", err)
 		return false
 	}
-	wallNowMs := uint64(time.Now().UnixMilli())
-	monoNow := time.Now()
-
+	now := c.now()
 	switch msg.Type {
 	case "projection":
-		if msg.Envelope == nil {
-			return false
+		err := c.applyProjection(msg, now, true)
+		if c.delivery != nil {
+			c.mu.Lock()
+			c.sessionReady = err == nil && c.activeConn != nil
+			c.mu.Unlock()
+			if err == nil {
+				c.delivery.lastWorker = now
+			}
 		}
-		proj, err := c.cfg.Verifier.VerifyAndCommitProjection(msg.Envelope, msg.Delegation, wallNowMs, monoNow)
 		if err != nil {
 			c.logf("controlws: rejected projection: %v", err)
 			return false
 		}
-		c.mu.Lock()
-		c.lkgFailedClosed = false
-		c.mu.Unlock()
-		if c.cfg.Telemetry != nil {
-			c.cfg.Telemetry.RecordControlProjection(proj.TrustEpoch, proj.PolicyRevision, len(proj.Devices))
-		}
-		c.mirrorActive()
-		c.pruneAndRebuildLocked(proj)
-		c.signalMaintenance()
 		return true
-	case "runtime_snapshot":
-		proj := c.cfg.Verifier.ActiveProjection()
-		if proj == nil {
-			return false
+	case "runtime_snapshot", "runtime_update":
+		if msg.Type == "runtime_update" {
+			msg.Runtimes = []*NodeRuntime{msg.Runtime}
 		}
-		changed := false
-		for _, rt := range msg.Runtimes {
-			if c.ingestPeerRuntime(proj, rt, wallNowMs) {
-				changed = true
+		if c.delivery != nil {
+			c.mu.Lock()
+			blocked := c.activeConn != nil && !c.sessionReady
+			c.mu.Unlock()
+			if blocked {
+				return false
 			}
+			c.delivery.lastWorker = now
 		}
-		if changed {
-			c.rebuildAndPublish(proj)
-		}
+		_ = c.applyRuntimes(msg.Runtimes, now, true)
 	case "device_cert":
 		if msg.Envelope == nil {
 			return false
@@ -1054,23 +1060,11 @@ func (c *ControlClient) handleServerMessage(data []byte) bool {
 			cp := renewed
 			c.cfg.OnDeviceCertRenewed(&cp)
 		}
-	case "runtime_update":
-		proj := c.cfg.Verifier.ActiveProjection()
-		if proj == nil || msg.Runtime == nil {
-			return false
-		}
-		if c.ingestPeerRuntime(proj, msg.Runtime, wallNowMs) {
-			c.rebuildAndPublish(proj)
-		}
 	}
 	return false
 }
 
 func (c *ControlClient) ingestPeerRuntime(proj *SecurityProjection, rt *NodeRuntime, wallNowMs uint64) bool {
-	if c.enforceLkgLease(wallNowMs, time.Now()) != LkgActive {
-		// Per chg-y2eyh0: degraded grace / fail-closed MUST NOT admit new peer sessions.
-		return false
-	}
 	_, curCert := c.cfg.Edge.Credentials()
 	if rt == nil || curCert == nil || rt.StableID == curCert.StableID {
 		return false
@@ -1155,7 +1149,7 @@ func (c *ControlClient) rebuildAndPublish(proj *SecurityProjection) {
 	)
 	if err != nil {
 		if errors.Is(err, ErrSelfDeviceNotFound) {
-			c.handleRevoked()
+			c.revokeLocked()
 		}
 		return
 	}
@@ -1187,6 +1181,12 @@ func (c *ControlClient) rebuildAndPublish(proj *SecurityProjection) {
 }
 
 func (c *ControlClient) handleRevoked() {
+	c.applyMu.Lock()
+	defer c.applyMu.Unlock()
+	c.revokeLocked()
+}
+
+func (c *ControlClient) revokeLocked() {
 	c.mu.Lock()
 	if c.revoked {
 		c.mu.Unlock()
@@ -1198,6 +1198,10 @@ func (c *ControlClient) handleRevoked() {
 	c.lastNetMap = nil
 	c.mu.Unlock()
 
+	c.checkListenerLocked()
+	if c.delivery != nil {
+		c.cancel()
+	}
 	if err := c.cfg.Verifier.invalidateCache(); err != nil {
 		c.cacheError("invalidate", err)
 	}

@@ -1,0 +1,216 @@
+// Copyright (c) Stormbird Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+
+//go:build !js
+
+package controlws
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/sagernet/tailscale/types/key"
+)
+
+func encoded(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := encodeRecovery(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestImportAndWorkerReturn(t *testing.T) {
+	f := newCacheFixture(t)
+	c := recoveryClient(t, f, RecoveryConfig{HawkID: "peer", Port: 8723, DialContext: func(context.Context, netip.AddrPort) (net.Conn, error) { return nil, net.ErrClosed }})
+	now := time.UnixMilli(int64(f.now))
+	c.delivery.now = func() time.Time { return now }
+	deliver(t, c, authorityMessage(t, f))
+	deliver(t, c, controlServerMsg{Type: "runtime_update", Runtime: &f.rt})
+	_, priv, _ := ed25519.GenerateKey(nil)
+	p := f.proj
+	p.TrustEpoch, p.PolicyRevision = 2, 2
+	raw := encoded(t, signRecovery(t, f, p, priv))
+	now = now.Add(5 * time.Minute)
+	if err := c.ImportRecovery(raw); err != nil {
+		t.Fatal(err)
+	}
+	anchor := c.cfg.Verifier.acceptedAt
+	now = now.Add(time.Second)
+	if err := c.ImportRecovery(raw); err != nil || c.cfg.Verifier.acceptedAt != anchor {
+		t.Fatalf("replay reset lease: %v", err)
+	}
+
+	// The Worker refused this bundle because it knew an additional revocation.
+	// It may even have a higher revision in its older epoch.
+	f.proj.PolicyRevision = 9
+	f.proj.RevokedStableIDs = []string{"peer"}
+	if c.handleServerMessage(encoded(t, authorityMessage(t, f))) {
+		t.Fatal("admitted rollback")
+	}
+	c.workerPong()
+	if _, ok := c.hawkAddress(now); !ok || c.Connected() || c.cfg.Verifier.ActiveProjection().TrustEpoch != 2 {
+		t.Fatal("rollback disabled recovery")
+	}
+	// Owner supplies both histories to issue, distributes the correction and
+	// posts it to the Worker. Authority adoption spends the delegation.
+	f.proj.TrustEpoch, f.proj.PolicyRevision = 2, 10
+	f.proj.IssuedAtMs = uint64(now.UnixMilli())
+	f.proj.NotAfterMs = f.proj.IssuedAtMs + MaxEphemeralKeyCertTTLMs
+	corrected := signRecovery(t, f, f.proj, priv)
+	if err := c.ImportRecovery(encoded(t, corrected)); err != nil || len(c.LastNetMap().Peers) != 0 {
+		t.Fatalf("correction: %v", err)
+	}
+	deliver(t, c, controlServerMsg{Type: "projection", Envelope: corrected.Projection, Delegation: corrected.Delegation})
+	if c.delivery.lastWorker != now {
+		t.Fatal("did not return to adopted Worker")
+	}
+	deliver(t, c, authorityMessage(t, f))
+	f.proj.PolicyRevision++
+	if err := c.ImportRecovery(encoded(t, signRecovery(t, f, f.proj, priv))); err == nil {
+		t.Fatal("spent delegation reused")
+	}
+	deliver(t, c, authorityMessage(t, f))
+	if c.cfg.Verifier.ActiveProjection().PolicyRevision != 11 {
+		t.Fatal("authority renewal failed")
+	}
+}
+
+func TestImportPeerVerification(t *testing.T) {
+	f := newCacheFixture(t)
+	c := recoveryClient(t, f, RecoveryConfig{HawkID: "peer"})
+	deliver(t, c, authorityMessage(t, f))
+	deliver(t, c, controlServerMsg{Type: "runtime_update", Runtime: &f.rt})
+	before := c.LastNetMap().Peers[0]
+	rt := f.rt
+	rt.HomeDERP = 99
+	rt.Endpoints = []string{"192.0.2.8:1234"}
+	newKey := key.NewNode().Public()
+	rt.EphemeralKeyCert, _ = SignEphemeralKeyCert(f.peer, "peer", "peer", 1, newKey, key.NewDisco().Public(), 2, f.now, 60000)
+	msg := controlServerMsg{Type: "runtime_snapshot", Runtimes: []*NodeRuntime{&rt}}
+	if err := c.ImportRecovery(encoded(t, msg)); err != nil {
+		t.Fatal(err)
+	}
+	after := c.LastNetMap().Peers[0]
+	if after.Key() != newKey || after.HomeDERP() != before.HomeDERP() || after.Endpoints().At(0) != before.Endpoints().At(0) {
+		t.Fatal("unsigned hints changed or signed key ignored")
+	}
+	rt.EphemeralKeyCert.SignatureHex = "bad"
+	for _, bad := range [][]byte{encoded(t, msg), encoded(t, controlServerMsg{Type: "runtime_update", Runtime: &f.rt}), encoded(t, authorityMessage(t, f)), []byte(`{"type":"runtime_snapshot","runtimes":[],"extra":0}`), []byte(`{}{}`), make([]byte, maxCacheBytes+1)} {
+		if err := c.ImportRecovery(bad); err == nil {
+			t.Fatal("accepted invalid import")
+		}
+	}
+	if c.LastNetMap().Peers[0].Key() != newKey {
+		t.Fatal("invalid import modified keys")
+	}
+}
+
+func TestRecoveryOff(t *testing.T) {
+	f := newCacheFixture(t)
+	c := f.client(t)
+	deliver(t, c, authorityMessage(t, f))
+	if c.delivery != nil || c.cfg.Verifier.monotonic.Recovery != nil || c.ImportRecovery(nil) != ErrRecoveryDisabled {
+		t.Fatal("recovery enabled implicitly")
+	}
+	if _, err := c.ExportRuntime(); !errors.Is(err, ErrRecoveryDisabled) {
+		t.Fatal(err)
+	}
+	if _, err := c.MirrorSnapshot(); !errors.Is(err, ErrRecoveryDisabled) {
+		t.Fatal(err)
+	}
+	files, _ := os.ReadDir(filepath.Dir(f.path))
+	if len(files) != 3 {
+		t.Fatalf("expected only existing monotonic store, cache and telemetry: %v", files)
+	}
+}
+
+func TestHawkLimitsAndIdentity(t *testing.T) {
+	f := newCacheFixture(t)
+	dir := t.TempDir()
+	c := recoveryClient(t, f, RecoveryConfig{HawkID: "self", Port: 8723, PublicationDir: dir})
+	now := time.UnixMilli(int64(f.now))
+	c.delivery.now = func() time.Time { return now }
+	deliver(t, c, authorityMessage(t, f))
+	deliver(t, c, controlServerMsg{Type: "runtime_update", Runtime: &f.rt})
+	_, priv, _ := ed25519.GenerateKey(nil)
+	f.proj.TrustEpoch, f.proj.PolicyRevision = 2, 2
+	b := encoded(t, signRecovery(t, f, f.proj, priv))
+	if err := os.WriteFile(filepath.Join(dir, "current.json"), b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bundle.basis"), []byte("private"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.recoveryStep(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	h := &recoveryHandler{c: c, local: netip.MustParseAddrPort("100.64.10.1:8723"), byPeer: map[string]requestWindow{}}
+	req := func(from, method, path string, body []byte, want int) []byte {
+		t.Helper()
+		r := httptest.NewRequest(method, path, bytes.NewReader(body))
+		r.RemoteAddr = from + ":1234"
+		r.Header.Set("X-Forwarded-For", "100.64.10.2")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s got %d want %d", path, w.Code, want)
+		}
+		return w.Body.Bytes()
+	}
+	const peer = "100.64.10.2"
+	req("192.0.2.1", "GET", "/bundle", nil, 403)
+	if !bytes.Equal(req(peer, "GET", "/bundle", nil, 200), b) {
+		t.Fatal("wrong bundle")
+	}
+	req(peer, "GET", "/bundle.basis", nil, 404)
+	req(peer, "POST", "/runtime_update", make([]byte, maxUpload+1), 413)
+	rt := f.rt
+	rt.StableID = "self"
+	req(peer, "POST", "/runtime_update", encoded(t, controlServerMsg{Type: "runtime_update", Runtime: &rt}), 400)
+	rt = f.rt
+	bad := *rt.EphemeralKeyCert
+	bad.SignatureHex = "bad"
+	rt.EphemeralKeyCert = &bad
+	req(peer, "POST", "/runtime_update", encoded(t, controlServerMsg{Type: "runtime_update", Runtime: &rt}), 400)
+	req(peer, "POST", "/runtime_update", encoded(t, controlServerMsg{Type: "runtime_update", Runtime: &f.rt}), 204)
+	for range 2 {
+		req(peer, "GET", "/runtime_snapshot", nil, 200)
+	}
+	req(peer, "GET", "/bundle", nil, 429)
+	now = now.Add(time.Minute)
+	for range 20 {
+		req("192.0.2.1", "GET", "/bundle", nil, 403)
+	}
+	req(peer, "GET", "/bundle", nil, 429)
+	now = now.Add(time.Second)
+	f.proj.PolicyRevision++
+	f.proj.RevokedStableIDs = []string{"peer"}
+	if err := c.ImportRecovery(encoded(t, signRecovery(t, f, f.proj, priv))); err != nil {
+		t.Fatal(err)
+	}
+	req(peer, "GET", "/bundle", nil, 403)
+}
+
+func FuzzDelivery(f *testing.F) {
+	f.Add([]byte(`{"projection":{},"delegation":{}}`))
+	f.Add([]byte(`{"type":"runtime_snapshot","runtimes":[]}`))
+	f.Add([]byte(`{"type":"runtime_update","runtime":null}`))
+	f.Fuzz(func(t *testing.T, b []byte) {
+		msg, err := parseDelivery(b)
+		if err == nil && (!json.Valid(b) || len(b) > maxCacheBytes || msg.Type == "") {
+			t.Fatal("accepted invalid document")
+		}
+	})
+}
