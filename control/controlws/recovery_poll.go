@@ -8,6 +8,7 @@ package controlws
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net"
@@ -79,7 +80,17 @@ func (c *ControlClient) recoveryStep(ctx context.Context) error {
 		raw, err := readRecoveryFile(filepath.Join(rc.PublicationDir, "current.json"))
 		if err == nil {
 			c.applyMu.Lock()
-			err = c.importLocked(raw, "projection")
+			// Monotonic floors can never make a superseded bundle useful
+			// again. Deduplicate by contents across atomic replacements.
+			// Transient errors must still retry on every tick.
+			digest := sha256.Sum256(raw)
+			if digest != c.delivery.supersededPublication {
+				err = c.importLocked(raw, "projection")
+				if errors.Is(err, errSupersededBundle) {
+					c.delivery.supersededPublication = digest
+					err = fmt.Errorf("current.json: %w", err)
+				}
+			}
 			c.applyMu.Unlock()
 		}
 		if err != nil && !errors.Is(err, os.ErrNotExist) {

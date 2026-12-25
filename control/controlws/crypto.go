@@ -27,6 +27,7 @@ const (
 var (
 	ErrInvalidSignature  = errors.New("controlws: invalid signature")
 	ErrRollbackRejected  = errors.New("controlws: projection rollback rejected")
+	errSupersededBundle  = fmt.Errorf("%w: recovery bundle superseded by a newer projection or a spent delegation", ErrRollbackRejected)
 	ErrStaleOrClockSkew  = errors.New("controlws: projection stale or outside clock skew")
 	ErrWallClockRollback = errors.New("controlws: wall clock regressed behind persisted floor")
 	ErrUnknownField      = errors.New("controlws: strict JSON schema violation")
@@ -242,12 +243,15 @@ func (cv *ClientVerifier) verifyProjectionLocked(env, recoveryDelegation *Signed
 				if del.Version == 1 &&
 					del.TrustEpoch == p.TrustEpoch &&
 					(!cv.trackRecovery || p.NotAfterMs <= del.ExpiresAtMs) &&
-					del.RecoverySignerKeyID == env.SignerKeyID &&
-					epochAllowed &&
-					wallNowMs+MaxClockSkewMs >= del.IssuedAtMs &&
-					wallNowMs < del.ExpiresAtMs {
-					if rkBytes, err := hex.DecodeString(del.RecoveryVerifyingKeyHex); err == nil && len(rkBytes) == ed25519.PublicKeySize {
-						verifiedByRecovery = VerifyEnvelope(env, DomainProjection, ed25519.PublicKey(rkBytes)) == nil
+					del.RecoverySignerKeyID == env.SignerKeyID {
+					// Authenticate both signatures before distinguishing a spent
+					// delegation from a forged bundle. Neither can advance state.
+					rk, err := hex.DecodeString(del.RecoveryVerifyingKeyHex)
+					if err == nil && VerifyEnvelope(env, DomainProjection, ed25519.PublicKey(rk)) == nil {
+						if cv.trackRecovery && !epochAllowed {
+							return nil, errSupersededBundle
+						}
+						verifiedByRecovery = epochAllowed && wallNowMs+MaxClockSkewMs >= del.IssuedAtMs && wallNowMs < del.ExpiresAtMs
 					}
 				}
 			}

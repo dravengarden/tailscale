@@ -24,6 +24,7 @@ on `tsnet.Server.DiscoKeyStore` before starting tsnet.
   Abort on error. Keep the signer's complete `--bundles` archive and matching
   `.basis` records private. Publish only the exact issued bundle by atomic
   rename to `PublicationDir/current.json`. Hawk checks it every five seconds.
+  Remove `current.json` after the Worker adopts the recovery state.
 * Pass file bytes to `ImportRecovery([]byte) error` on the running, unpaused
   client. Import a delegated bundle first, then separate runtime snapshots or
   peer `ExportRuntime() ([]byte, error)` updates. Limit IPC inputs to 8 MiB
@@ -61,10 +62,12 @@ state observed by this process.
 
 Use the snapshot as `--state` with the original `--bundles` archive including
 its private basis records. Run `issue` again, adding `--rebase` when requested.
-Publish the correction and POST it to `/v1/admin/break-glass`. An accepted
-Worker broadcast, including the identical adopted bundle, resumes Worker
-control. Never lower the floor. Until correction, devices cannot enforce
-revocations they have not learned. If the lease lapses first, use file import.
+Publish the correction and POST it to `/v1/admin/break-glass`. When a
+below-floor session receives a compatible projection, the client reconnects
+once with jitter to obtain a fresh peer list. Existing verified peers stay
+available during the reconnect. Never lower the floor. Until correction,
+devices cannot enforce revocations they have not learned. If the lease
+lapses first, use file import.
 
 ## Reproduce the Rust interoperability tests
 
