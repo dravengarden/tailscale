@@ -263,6 +263,10 @@ type Config struct {
 	// Tailscale start and kept only in memory.
 	ForceDiscoKey key.DiscoPrivate
 
+	// RotateDiscoKey optionally persists and returns the replacement for
+	// ForceDiscoKey. On error the current key remains active.
+	RotateDiscoKey func() (key.DiscoPrivate, error)
+
 	// OnDERPRecv, if non-nil, is called for every non-disco packet
 	// received from DERP before the peer map lookup. If it returns
 	// true, the packet is considered handled and is not passed to
@@ -449,6 +453,7 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 		ControlKnobs:   conf.ControlKnobs,
 		PeerByKeyFunc:  e.PeerByKey,
 		ForceDiscoKey:  conf.ForceDiscoKey,
+		RotateDiscoKey: conf.RotateDiscoKey,
 		OnDERPRecv:     conf.OnDERPRecv,
 		LookupHook:     conf.LookupHook,
 	}

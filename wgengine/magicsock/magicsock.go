@@ -282,6 +282,10 @@ type Conn struct {
 	// discoAtomic is the current disco private and public keypair for this conn.
 	discoAtomic discoAtomic
 
+	// Serialize persistent rotations without holding mu across disk I/O.
+	discoRotationMu sync.Mutex
+	rotateDiscoKey  func() (key.DiscoPrivate, error)
+
 	// usingCacheNetmap is whether the latest update to self and peersByID are from a cached network map.
 	usingCachedNetmap atomic.Bool
 
@@ -537,6 +541,10 @@ type Options struct {
 	// Tailscale start and kept only in memory.
 	ForceDiscoKey key.DiscoPrivate
 
+	// RotateDiscoKey optionally persists and returns the replacement for
+	// ForceDiscoKey. On error the current key remains active.
+	RotateDiscoKey func() (key.DiscoPrivate, error)
+
 	// OnDERPRecv, if non-nil, is called for every non-disco packet
 	// received from DERP before the peer map lookup. If it returns
 	// true, the packet is considered handled and is not passed to
@@ -679,6 +687,7 @@ func NewConn(opts Options) (*Conn, error) {
 	if !opts.ForceDiscoKey.IsZero() {
 		c.discoAtomic.Set(opts.ForceDiscoKey)
 	}
+	c.rotateDiscoKey = opts.RotateDiscoKey
 	c.eventBus = opts.EventBus
 	c.port.Store(uint32(opts.Port))
 	c.controlKnobs = opts.ControlKnobs
@@ -1305,11 +1314,25 @@ func (c *Conn) DiscoPublicKey() key.DiscoPublic {
 // This is primarily for debugging and testing purposes, a future enhancement
 // should provide a mechanism for seamless rotation by supporting short term use
 // of the old key.
-func (c *Conn) RotateDiscoKey() {
-	oldShort := c.discoAtomic.Short()
-	newPrivate := key.NewDisco()
+func (c *Conn) RotateDiscoKey() error {
+	c.discoRotationMu.Lock()
+	defer c.discoRotationMu.Unlock()
+	var newPrivate key.DiscoPrivate
+	if c.rotateDiscoKey != nil {
+		var err error
+		newPrivate, err = c.rotateDiscoKey()
+		if err != nil {
+			return err
+		}
+		if newPrivate.IsZero() {
+			return errors.New("empty replacement disco key")
+		}
+	} else {
+		newPrivate = key.NewDisco()
+	}
 
 	c.mu.Lock()
+	oldShort := c.discoAtomic.Short()
 	c.discoAtomic.Set(newPrivate)
 	newShort := c.discoAtomic.Short()
 	c.discoInfo = make(map[key.DiscoPublic]*discoInfo)
@@ -1326,6 +1349,7 @@ func (c *Conn) RotateDiscoKey() {
 	if connCtx != nil {
 		c.ReSTUN("disco-key-rotation")
 	}
+	return nil
 }
 
 // determineEndpoints returns the machine's endpoint addresses. It does a STUN

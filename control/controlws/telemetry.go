@@ -16,6 +16,7 @@ import (
 // TelemetrySnapshot exposes structured counters for VictoriaMetrics / Clio AI diagnosis
 // ($0 Cloudflare cost: persisted locally with rotation, never spammed to CF).
 type TelemetrySnapshot struct {
+	DiscoKeyErrors      uint64            `json:"disco_key_errors"`
 	CachePeersSkipped   uint64            `json:"cache_peers_skipped"`
 	NatMapping          string            `json:"nat_mapping"`
 	NatFiltering        string            `json:"nat_filtering"`
@@ -42,6 +43,7 @@ type TelemetryRecorder struct {
 	portmapProto string
 	tierCounts   map[string]uint64
 
+	discoKeyErrors    atomic.Uint64
 	cachePeersSkipped atomic.Uint64
 	stunProxyLeaks    atomic.Uint64
 	punchAttempts     atomic.Uint64
@@ -151,6 +153,7 @@ func (t *TelemetryRecorder) Snapshot() TelemetrySnapshot {
 	t.mu.Unlock()
 
 	return TelemetrySnapshot{
+		DiscoKeyErrors:      t.discoKeyErrors.Load(),
 		CachePeersSkipped:   t.cachePeersSkipped.Load(),
 		NatMapping:          natMap,
 		NatFiltering:        natFilt,
@@ -179,7 +182,8 @@ func (t *TelemetryRecorder) RenderPrometheus() string {
 			"stormbird_tailnet_derp_4029_sheds_total %d\n"+
 			"stormbird_tailnet_ws_keepalive_pongs_total %d\n"+
 			"stormbird_tailnet_watchdog_rollbacks_total %d\n"+
-			"stormbird_tailnet_cache_peers_skipped_total %d\n",
+			"stormbird_tailnet_cache_peers_skipped_total %d\n"+
+			"stormbird_tailnet_disco_key_errors_total %d\n",
 		s.PunchAttempts,
 		s.PunchSuccesses,
 		s.StunProxyLeakEvents,
@@ -189,6 +193,7 @@ func (t *TelemetryRecorder) RenderPrometheus() string {
 		s.WSKeepalivePongs,
 		s.WatchdogRollbacks,
 		s.CachePeersSkipped,
+		s.DiscoKeyErrors,
 	)
 }
 

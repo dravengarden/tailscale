@@ -190,6 +190,7 @@ import (
 	"github.com/sagernet/tailscale/tailcfg"
 	"github.com/sagernet/tailscale/tsd"
 	"github.com/sagernet/tailscale/types/bools"
+	"github.com/sagernet/tailscale/types/key"
 	"github.com/sagernet/tailscale/types/logger"
 	"github.com/sagernet/tailscale/types/logid"
 	"github.com/sagernet/tailscale/types/nettype"
@@ -291,6 +292,13 @@ type Server struct {
 	// If empty, it defaults to the TS_CONTROL_URL environment variable.
 	// If that is also empty, the Tailscale default is used.
 	ControlURL string
+
+	// DiscoKeyStore optionally retains the discovery identity across restarts
+	// for a custom control client. By default each start generates a new key.
+	DiscoKeyStore interface {
+		LoadOrCreate() key.DiscoPrivate
+		Rotate() (key.DiscoPrivate, error)
+	}
 
 	// ControlClientGetter, if non-nil, overrides the controlclient factory
 	// on the embedded LocalBackend (used by opt-in Stormbird Cloudflare Tailnet
@@ -873,6 +881,10 @@ func (s *Server) start() (reterr error) {
 		ExtraRootCAs:  sys.ExtraRootCAs,
 		Metrics:       sys.UserMetricsRegistry(),
 		LookupHook:    s.LookupHook,
+	}
+	if s.DiscoKeyStore != nil {
+		engineConfig.ForceDiscoKey = s.DiscoKeyStore.LoadOrCreate()
+		engineConfig.RotateDiscoKey = s.DiscoKeyStore.Rotate
 	}
 	if s.Tun != nil {
 		if s.Router != nil {
