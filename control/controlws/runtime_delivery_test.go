@@ -88,6 +88,25 @@ func TestPollSkipsUnusablePeer(t *testing.T) {
 	}
 }
 
+// A client on an older projection must still renew known peers when Hawk
+// already serves several newly enrolled devices.
+func TestPollSkipsManyUnknownPeers(t *testing.T) {
+	f := newCacheFixture(t)
+	c := recoveryClient(t, f, RecoveryConfig{HawkID: "peer"})
+	c.delivery.now = func() time.Time { return time.UnixMilli(int64(f.now)) }
+	deliver(t, c, authorityMessage(t, f))
+	deliver(t, c, controlServerMsg{Type: "runtime_update", Runtime: &f.rt})
+	rts := []*NodeRuntime{testRuntime(t, f, "new1", 1, f.now, 0), testRuntime(t, f, "new2", 1, f.now, 0),
+		testRuntime(t, f, "new3", 1, f.now, 0), testRuntime(t, f, "peer", 2, f.now, 0)}
+	raw := encoded(t, controlServerMsg{Type: "runtime_snapshot", Runtimes: rts})
+	c.applyMu.Lock()
+	err := c.importLocked(raw, "runtime_snapshot")
+	c.applyMu.Unlock()
+	if err != nil || c.verifiedPeers["peer"].KeySeq != 2 || len(c.verifiedPeers) != 1 {
+		t.Fatalf("peers %v, err %v", c.verifiedPeers, err)
+	}
+}
+
 func TestHawkUploadLifetime(t *testing.T) {
 	f := newCacheFixture(t)
 	c := recoveryClient(t, f, RecoveryConfig{HawkID: "self", Port: 8723})

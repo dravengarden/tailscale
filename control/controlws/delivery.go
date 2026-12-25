@@ -256,7 +256,9 @@ func (c *ControlClient) applyRuntimes(rts []*NodeRuntime, now time.Time, source 
 	}
 	if source != runtimeWorker {
 		_, self := c.cfg.Edge.Credentials()
-		if len(rts) > len(p.Devices) {
+		// Hawk's newer projection can list devices this client does not
+		// know yet. parseDelivery already bounds the size of a poll.
+		if source != runtimePoll && len(rts) > len(p.Devices) {
 			return ErrInvalidEphemeralCert
 		}
 		cv.mu.Lock()
