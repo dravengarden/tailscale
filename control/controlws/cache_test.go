@@ -140,14 +140,14 @@ func TestCacheLease(t *testing.T) {
 	f.seed(t)
 	for _, ms := range []uint64{f.now - MaxClockSkewMs - 2000, f.proj.NotAfterMs + MaxClockSkewMs + 1, f.proj.NotAfterMs + MaxClockSkewMs + MaxDegradedGraceMs + 1} {
 		v := f.client(t).cfg.Verifier
-		if _, _, err := v.loadCache(f.edge.ParsedCert, time.UnixMilli(int64(ms))); err == nil || v.ActiveProjection() != nil {
+		if _, _, err := v.loadCache(f.edge.ParsedCert, time.UnixMilli(int64(ms)), nil); err == nil || v.ActiveProjection() != nil {
 			t.Fatalf("accepted at %d", ms)
 		}
 	}
 	v := f.client(t).cfg.Verifier
 	ms := f.proj.NotAfterMs - 1000
 	now := time.UnixMilli(int64(ms))
-	if _, _, err := v.loadCache(f.edge.ParsedCert, now); err != nil {
+	if _, _, err := v.loadCache(f.edge.ParsedCert, now, nil); err != nil {
 		t.Fatal(err)
 	}
 	if v.acceptedLeaseMs != 1000 || v.LkgStatus(ms, now.Add(6*time.Minute)) != LkgDegradedGrace || v.LkgStatus(ms, now.Add(7*time.Hour)) != LkgFailClosed {
@@ -224,7 +224,7 @@ func TestCacheRecovery(t *testing.T) {
 	if _, err := restart.cfg.Verifier.VerifyAndCommitProjection(env, del, f.now, time.Now()); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("live recovery replay: %v", err)
 	}
-	if _, _, err := f.client(t).cfg.Verifier.loadCache(f.edge.ParsedCert, time.UnixMilli(int64(f.now+60001))); err == nil {
+	if _, _, err := f.client(t).cfg.Verifier.loadCache(f.edge.ParsedCert, time.UnixMilli(int64(f.now+60001)), nil); err == nil {
 		t.Fatal("expired delegation")
 	}
 }
@@ -274,7 +274,7 @@ func FuzzNetworkCache(f *testing.F) {
 }
 
 func TestCacheReverifiesCommittedContent(t *testing.T) {
-	for _, tc := range []string{"projection", "peer", "revoked", "epoch-floor", "clock-floor", "expired-peer"} {
+	for _, tc := range []string{"projection", "peer", "revoked", "epoch-floor", "clock-floor", "expired-peer", "missing", "expired-rollback", "expired-bad-signature"} {
 		t.Run(tc, func(t *testing.T) {
 			f := newCacheFixture(t)
 			v := f.seed(t).cfg.Verifier
@@ -302,8 +302,16 @@ func TestCacheReverifiesCommittedContent(t *testing.T) {
 			case "clock-floor":
 				v.monotonic.LastVerifiedServerMs = f.now + MaxClockSkewMs + 1
 				want = ErrWallClockRollback
-			case "expired-peer":
+			case "missing":
+				f.proj.Devices = f.proj.Devices[:1]
+				file.Projection, _ = SignEnvelope(f.proj, DomainProjection, "auth", f.auth)
+			case "expired-rollback":
+				file.Peers["peer"].EphemeralKeyCert, _ = SignEphemeralKeyCert(f.peer, "peer", "peer", 1, key.NewNode().Public(), key.NewDisco().Public(), 0, f.now-2000, 1000)
+			case "expired-peer", "expired-bad-signature":
 				file.Peers["peer"].EphemeralKeyCert, _ = SignEphemeralKeyCert(f.peer, "peer", "peer", 1, key.NewNode().Public(), key.NewDisco().Public(), 2, f.now-2000, 1000)
+				if tc == "expired-bad-signature" {
+					file.Peers["peer"].EphemeralKeyCert.SignatureHex = "invalid"
+				}
 			}
 			// Match the checksum so the verifier itself must reject the file.
 			raw, err = json.Marshal(file)
@@ -319,10 +327,48 @@ func TestCacheReverifiesCommittedContent(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, _, err = restart.loadCache(f.edge.ParsedCert, time.UnixMilli(int64(f.now)))
+			tel := NewTelemetryRecorder("", 0)
+			_, peers, err := restart.loadCache(f.edge.ParsedCert, time.UnixMilli(int64(f.now)), tel)
+			switch tc {
+			case "missing", "expired-peer", "revoked", "epoch-floor":
+				if err != nil || restart.ActiveProjection() == nil || len(peers) != 0 || tel.Snapshot().CachePeersSkipped != 1 {
+					t.Fatalf("expected one skipped peer and an active projection: %v", err)
+				}
+				return
+			}
 			if !errors.Is(err, want) || restart.ActiveProjection() != nil {
 				t.Fatalf("got %v, want %v without a partial restore", err, want)
 			}
 		})
+	}
+}
+
+func TestCacheSkipsOnlyExpiredPeers(t *testing.T) {
+	for _, all := range []bool{false, true} {
+		f := newCacheFixture(t)
+		other := f.proj.Devices[1]
+		other.StableID, other.IPv4 = "other", "100.64.10.3"
+		f.proj.Devices = append(f.proj.Devices, other)
+		if all {
+			f.rt.EphemeralKeyCert, _ = SignEphemeralKeyCert(f.peer, "peer", "peer", 1, key.NewNode().Public(), key.NewDisco().Public(), 1, f.now, 60000)
+		}
+		c := f.seed(t)
+		cert, err := SignEphemeralKeyCert(f.peer, "other", "other", 1, key.NewNode().Public(), key.NewDisco().Public(), 1, f.now, 60000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		deliver(t, c, controlServerMsg{Type: "runtime_update", Runtime: &NodeRuntime{StableID: "other", EphemeralKeyCert: cert}})
+		if len(c.LastNetMap().Peers) != 2 {
+			t.Fatal("missing initial peers")
+		}
+		rc := f.client(t)
+		proj, peers, err := rc.cfg.Verifier.loadCache(f.edge.ParsedCert, time.UnixMilli(int64(f.now+60000)), rc.cfg.Telemetry)
+		want := 1
+		if all {
+			want = 0
+		}
+		if err != nil || proj == nil || len(peers) != want || (!all && peers["peer"] == nil) || rc.cfg.Telemetry.Snapshot().CachePeersSkipped != uint64(2-want) {
+			t.Fatalf("all expired=%v: peers=%v err=%v", all, peers, err)
+		}
 	}
 }

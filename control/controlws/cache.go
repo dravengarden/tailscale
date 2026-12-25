@@ -120,7 +120,7 @@ func activeDevice(p *SecurityProjection, id string) *AuthoritativeDevice {
 	return nil
 }
 
-func (cv *ClientVerifier) loadCache(self *DeviceCert, now time.Time) (*SecurityProjection, map[string]*VerifiedPeerRuntime, error) {
+func (cv *ClientVerifier) loadCache(self *DeviceCert, now time.Time, telemetry *TelemetryRecorder) (*SecurityProjection, map[string]*VerifiedPeerRuntime, error) {
 	f, err := os.Open(cv.cachePath())
 	if err != nil {
 		return nil, nil, err
@@ -156,15 +156,33 @@ func (cv *ClientVerifier) loadCache(self *DeviceCert, now time.Time) (*SecurityP
 		return nil, nil, ErrSelfDeviceNotFound
 	}
 	peers := make(map[string]*VerifiedPeerRuntime, len(file.Peers))
+	devices := make(map[string]*AuthoritativeDevice, len(p.Devices))
+	for i := range p.Devices {
+		devices[p.Devices[i].StableID] = &p.Devices[i]
+	}
 	for id, rt := range file.Peers {
-		if id == self.StableID {
+		if id == self.StableID || rt == nil || rt.StableID != id || rt.EphemeralKeyCert == nil {
 			return nil, nil, ErrInvalidEphemeralCert
 		}
-		peer, err := tmp.VerifyPeerRuntime(activeDevice(p, id), rt, ms)
+		dev := devices[id]
+		if dev == nil {
+			// The projection no longer supplies a verification key for this peer.
+			continue
+		}
+		peer, err := tmp.VerifyPeerRuntime(dev, rt, ms)
+		if errors.Is(err, errExpiredPeerCert) {
+			continue
+		}
 		if err != nil {
 			return nil, nil, err
 		}
-		peers[id] = peer
+		if !slices.Contains(p.RevokedStableIDs, id) && dev.AuthEpoch >= p.MinAuthEpochs[id] {
+			peers[id] = peer
+		}
+	}
+	if skipped := len(file.Peers) - len(peers); skipped > 0 && telemetry != nil {
+		telemetry.cachePeersSkipped.Add(uint64(skipped))
+		telemetry.emitJSONL("control_cache_peers_skipped", map[string]any{"count": skipped})
 	}
 	cv.active, cv.activeEnvelope, cv.delegation = tmp.active, tmp.activeEnvelope, tmp.delegation
 	cv.acceptedAt, cv.acceptedLeaseMs = tmp.acceptedAt, tmp.acceptedLeaseMs
@@ -183,7 +201,7 @@ func (c *ControlClient) restoreCache() {
 		return
 	}
 	_, self := c.cfg.Edge.Credentials()
-	p, peers, err := c.cfg.Verifier.loadCache(self, time.Now())
+	p, peers, err := c.cfg.Verifier.loadCache(self, time.Now(), c.cfg.Telemetry)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			c.cacheError("restore", err)

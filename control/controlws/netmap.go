@@ -32,6 +32,7 @@ const (
 var (
 	ErrSelfDeviceNotFound   = errors.New("controlws: self stable_id not found or revoked in projection")
 	ErrInvalidEphemeralCert = errors.New("controlws: invalid or non-monotonic ephemeral key cert")
+	errExpiredPeerCert      = fmt.Errorf("%w: expired", ErrInvalidEphemeralCert)
 )
 
 // NodeRuntime matches `tailnet_control_core::NodeRuntime` byte-for-byte.
@@ -120,8 +121,7 @@ func (cv *ClientVerifier) VerifyPeerRuntime(
 		cert.Generation != dev.Generation ||
 		cert.ExpiresAtMs <= cert.IssuedAtMs ||
 		cert.ExpiresAtMs-cert.IssuedAtMs > MaxEphemeralKeyCertTTLMs ||
-		wallNowMs+EphemeralKeySkewMs < cert.IssuedAtMs ||
-		wallNowMs >= cert.ExpiresAtMs {
+		wallNowMs+EphemeralKeySkewMs < cert.IssuedAtMs {
 		return nil, ErrInvalidEphemeralCert
 	}
 
@@ -145,6 +145,12 @@ func (cv *ClientVerifier) VerifyPeerRuntime(
 			cv.mu.Unlock()
 			return nil, ErrInvalidEphemeralCert
 		}
+	}
+	// Expiration is recoverable on cache restore only after all identity,
+	// signature, key format and rollback checks have succeeded.
+	if wallNowMs >= cert.ExpiresAtMs {
+		cv.mu.Unlock()
+		return nil, errExpiredPeerCert
 	}
 	rec := PeerKeyRecord{
 		KeySeq:      cert.KeySeq,

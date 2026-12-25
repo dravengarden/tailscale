@@ -16,18 +16,19 @@ import (
 // TelemetrySnapshot exposes structured counters for VictoriaMetrics / Clio AI diagnosis
 // ($0 Cloudflare cost: persisted locally with rotation, never spammed to CF).
 type TelemetrySnapshot struct {
-	NatMapping             string            `json:"nat_mapping"`
-	NatFiltering           string            `json:"nat_filtering"`
-	StunProxyLeakEvents    uint64            `json:"stun_proxy_leak_events"`
-	PortmapProtocol        string            `json:"portmap_protocol"`
-	PunchAttempts          uint64            `json:"punch_attempts"`
-	PunchSuccesses         uint64            `json:"punch_successes"`
-	DerpTxBytes            uint64            `json:"derp_tx_bytes"`
-	DerpRxBytes            uint64            `json:"derp_rx_bytes"`
-	Derp4029Sheds          uint64            `json:"derp_4029_sheds"`
-	WSKeepalivePongs       uint64            `json:"ws_keepalive_pongs"`
-	WatchdogRollbacks      uint64            `json:"watchdog_rollbacks"`
-	PathTierCounts         map[string]uint64 `json:"path_tier_counts"`
+	CachePeersSkipped   uint64            `json:"cache_peers_skipped"`
+	NatMapping          string            `json:"nat_mapping"`
+	NatFiltering        string            `json:"nat_filtering"`
+	StunProxyLeakEvents uint64            `json:"stun_proxy_leak_events"`
+	PortmapProtocol     string            `json:"portmap_protocol"`
+	PunchAttempts       uint64            `json:"punch_attempts"`
+	PunchSuccesses      uint64            `json:"punch_successes"`
+	DerpTxBytes         uint64            `json:"derp_tx_bytes"`
+	DerpRxBytes         uint64            `json:"derp_rx_bytes"`
+	Derp4029Sheds       uint64            `json:"derp_4029_sheds"`
+	WSKeepalivePongs    uint64            `json:"ws_keepalive_pongs"`
+	WatchdogRollbacks   uint64            `json:"watchdog_rollbacks"`
+	PathTierCounts      map[string]uint64 `json:"path_tier_counts"`
 }
 
 // TelemetryRecorder writes rotating Clio-compatible JSONL events locally and keeps
@@ -41,6 +42,7 @@ type TelemetryRecorder struct {
 	portmapProto string
 	tierCounts   map[string]uint64
 
+	cachePeersSkipped atomic.Uint64
 	stunProxyLeaks    atomic.Uint64
 	punchAttempts     atomic.Uint64
 	punchSuccesses    atomic.Uint64
@@ -149,6 +151,7 @@ func (t *TelemetryRecorder) Snapshot() TelemetrySnapshot {
 	t.mu.Unlock()
 
 	return TelemetrySnapshot{
+		CachePeersSkipped:   t.cachePeersSkipped.Load(),
 		NatMapping:          natMap,
 		NatFiltering:        natFilt,
 		StunProxyLeakEvents: t.stunProxyLeaks.Load(),
@@ -175,7 +178,8 @@ func (t *TelemetryRecorder) RenderPrometheus() string {
 			"stormbird_tailnet_derp_rx_bytes_total %d\n"+
 			"stormbird_tailnet_derp_4029_sheds_total %d\n"+
 			"stormbird_tailnet_ws_keepalive_pongs_total %d\n"+
-			"stormbird_tailnet_watchdog_rollbacks_total %d\n",
+			"stormbird_tailnet_watchdog_rollbacks_total %d\n"+
+			"stormbird_tailnet_cache_peers_skipped_total %d\n",
 		s.PunchAttempts,
 		s.PunchSuccesses,
 		s.StunProxyLeakEvents,
@@ -184,6 +188,7 @@ func (t *TelemetryRecorder) RenderPrometheus() string {
 		s.Derp4029Sheds,
 		s.WSKeepalivePongs,
 		s.WatchdogRollbacks,
+		s.CachePeersSkipped,
 	)
 }
 
