@@ -12,13 +12,17 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/sagernet/tailscale/types/key"
 )
 
@@ -213,4 +217,117 @@ func FuzzDelivery(f *testing.F) {
 			t.Fatal("accepted invalid document")
 		}
 	})
+}
+
+func TestRecoverySchedule(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newCacheFixture(t)
+		var calls atomic.Int32
+		dial := func(_ context.Context, dst netip.AddrPort) (net.Conn, error) {
+			if dst != netip.MustParseAddrPort("100.64.10.2:8723") {
+				t.Errorf("wrong signed destination %v", dst)
+			}
+			calls.Add(1)
+			return nil, net.ErrClosed
+		}
+		c := recoveryClient(t, f, RecoveryConfig{HawkID: "peer", Port: 8723, DialContext: dial})
+		deliver(t, c, authorityMessage(t, f))
+		deliver(t, c, controlServerMsg{Type: "runtime_update", Runtime: &f.rt})
+		stop := c.startRecovery()
+		defer stop()
+		check := func(wait time.Duration, want int32) {
+			t.Helper()
+			time.Sleep(wait)
+			synctest.Wait()
+			if n := calls.Load(); n != want {
+				t.Fatalf("got %d dials want %d", n, want)
+			}
+		}
+		synctest.Wait()
+		check(5*time.Minute-time.Second, 0)
+		check(time.Second, 1)
+		check(30*time.Second, 2)
+		deliver(t, c, authorityMessage(t, f))
+		check(4*time.Minute+30*time.Second, 2)
+		c.SetPaused(true)
+		check(time.Minute, 2)
+		c.SetPaused(false)
+		check(30*time.Second, 3)
+	})
+}
+
+func TestWorkerSocketBelowRecoveryFloor(t *testing.T) {
+	f := newCacheFixture(t)
+	_, sk, _ := ed25519.GenerateKey(nil)
+	p := f.proj
+	p.TrustEpoch, p.PolicyRevision = 2, 2
+	b := signRecovery(t, f, p, sk)
+	c := recoveryClient(t, f, RecoveryConfig{HawkID: "peer"})
+	if err := c.ImportRecovery(encoded(t, b)); err != nil {
+		t.Fatal(err)
+	}
+	// The first Worker projection after reconnect is valid but behind Hawk.
+	// Keep the same socket open for the eventual adoption broadcast.
+	old := encoded(t, authorityMessage(t, f))
+	p.PolicyRevision++
+	p.RevokedStableIDs = []string{"lost"}
+	correction := signRecovery(t, f, p, sk)
+	adopted := encoded(t, controlServerMsg{Type: "projection", Envelope: correction.Projection, Delegation: correction.Delegation})
+	proceed := make(chan struct{})
+	pongs := make(chan struct{}, 2)
+	c.cfg.OnKeepalivePong = func() { pongs <- struct{}{} }
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/edge/challenge" {
+			json.NewEncoder(w).Encode(ChallengeToken{Body: ChallengeBody{Version: 1, HostOrigin: r.Host}})
+			return
+		}
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.CloseNow()
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		if _, _, err := ws.Read(ctx); err != nil {
+			return
+		}
+		for _, msg := range [][]byte{old, adopted} {
+			if err := ws.Write(ctx, websocket.MessageText, msg); err != nil {
+				return
+			}
+			if err := ws.Write(ctx, websocket.MessageText, []byte("pong")); err != nil {
+				return
+			}
+			select {
+			case <-proceed:
+			case <-ctx.Done():
+				return
+			}
+		}
+		ws.Read(ctx)
+	}))
+	defer s.Close()
+	f.edge.BaseURL = s.URL
+	c.Start()
+	defer c.Shutdown()
+	wait := func() {
+		t.Helper()
+		select {
+		case <-pongs:
+		case <-time.After(4 * time.Second):
+			t.Fatal("no Worker response")
+		}
+	}
+	wait()
+	if c.Connected() || c.cfg.Verifier.ActiveProjection().TrustEpoch != 2 {
+		t.Fatal("incompatible Worker counted as healthy")
+	}
+	if err := c.ImportRecovery(encoded(t, correction)); err != nil {
+		t.Fatal(err)
+	}
+	close(proceed)
+	wait()
+	if !c.Connected() || c.cfg.Verifier.ActiveProjection().PolicyRevision != 3 {
+		t.Fatal("Worker adoption did not restore control")
+	}
 }
