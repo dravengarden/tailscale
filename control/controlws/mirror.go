@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -109,9 +110,78 @@ func (c *ControlClient) mirrorActive() {
 	if c.cfg.Recovery == nil || c.cfg.Recovery.MirrorDir == "" {
 		return
 	}
-	if err := c.writeMirror(); err != nil {
+	b, _ := c.cfg.Verifier.signedState()
+	if err := c.writeMirror(b); err != nil {
 		c.cacheError("mirror", err)
 	}
+}
+
+// mirrorWorkerRollback runs only on the Worker socket under applyMu. Retry
+// without the ordering floor on an isolated verifier. Keep the clock and
+// security floors, and supply no delegation, so only the authority can sign.
+// Even a failed disk write must leave the live session untouched.
+func (c *ControlClient) mirrorWorkerRollback(env *SignedEnvelope, now time.Time) bool {
+	if c.cfg.Recovery == nil || c.cfg.Recovery.MirrorDir == "" {
+		return false
+	}
+	cv := c.cfg.Verifier
+	_, floor := cv.signedState()
+	tmp := ClientVerifier{
+		trackRecovery: true, authorityPub: cv.authorityPub,
+		monotonic: MonotonicStore{LastVerifiedServerMs: floor.LastVerifiedServerMs, Recovery: floor.Recovery},
+	}
+	p, err := tmp.VerifyAndCommitProjection(env, nil, uint64(now.UnixMilli()), now)
+	if err != nil || p.TrustEpoch > floor.TrustEpoch ||
+		(p.TrustEpoch == floor.TrustEpoch && p.PolicyRevision >= floor.PolicyRevision) {
+		return false
+	}
+	if err := c.writeMirror(recoveryBundle{Projection: env}); err != nil {
+		c.cacheError("mirror", err)
+	}
+	return true
+}
+
+const (
+	mirrorHistory  = 32
+	maxMirrorFiles = mirrorHistory + 2
+)
+
+// Keep the highest authority revision in the current epoch (including a
+// spent delegation) and the newest preceding authority epoch (the basis for
+// a running recovery). Several recovery epochs can separate these two.
+// Within each epoch the names order by revision, then issue time.
+type mirrorAuthorities struct {
+	current, prior string
+}
+
+func (a *mirrorAuthorities) observe(currentEpoch, name string) {
+	if !strings.Contains(name, "-authority-") {
+		return
+	}
+	epoch, _, _ := strings.Cut(name, "-")
+	if epoch == currentEpoch {
+		a.current = max(a.current, name)
+	} else if epoch < currentEpoch {
+		a.prior = max(a.prior, name)
+	}
+}
+
+func mirrorObsolete(names []string) []string {
+	if len(names) <= mirrorHistory {
+		return nil
+	}
+	current, _, _ := strings.Cut(names[len(names)-1], "-")
+	var keep mirrorAuthorities
+	for _, n := range names {
+		keep.observe(current, n)
+	}
+	var obsolete []string
+	for _, n := range names[:len(names)-mirrorHistory] {
+		if n != keep.current && n != keep.prior {
+			obsolete = append(obsolete, n)
+		}
+	}
+	return obsolete
 }
 
 func mirrorNames(dir string) ([]string, error) {
@@ -129,7 +199,21 @@ func mirrorNames(dir string) ([]string, error) {
 	return names, nil // ReadDir sorts the zero-padded signed positions.
 }
 
-func (c *ControlClient) writeMirror() error {
+func (c *ControlClient) writeMirror(b recoveryBundle) error {
+	name, raw, err := b.mirrorRecord()
+	// Remember what the operator needs even if persistence fails. When
+	// recovery advances, the former current authority becomes historical.
+	_, floor := c.cfg.Verifier.signedState()
+	epoch := fmt.Sprintf("%020d", floor.TrustEpoch)
+	prev := c.delivery.mirrorExpected
+	var expected mirrorAuthorities
+	for _, n := range []string{prev.current, prev.prior, name} {
+		expected.observe(epoch, n)
+	}
+	c.delivery.mirrorExpected = expected
+	if err != nil {
+		return err
+	}
 	dir := c.cfg.Recovery.MirrorDir
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -141,30 +225,53 @@ func (c *ControlClient) writeMirror() error {
 	if !st.IsDir() || st.Mode().Perm()&0077 != 0 {
 		return errors.New("controlws: mirror directory must be private")
 	}
-	b, _ := c.cfg.Verifier.signedState()
-	name, raw, err := b.mirrorRecord()
+	names, err := mirrorNames(dir)
 	if err != nil {
 		return err
 	}
+	// Complete a prune interrupted after the previous atomic rename before
+	// adding another file. A persistent unlink error cannot grow the mirror.
+	if len(names) > maxMirrorFiles {
+		if err := c.pruneMirror(mirrorObsolete(names)); err != nil {
+			return err
+		}
+		names, err = mirrorNames(dir)
+		if err != nil {
+			return err
+		}
+	}
+	i, exists := slices.BinarySearch(names, name)
+	if !exists {
+		names = slices.Insert(names, i, name)
+	}
+	obsolete := mirrorObsolete(names)
+	if !exists && slices.Contains(obsolete, name) {
+		return nil // Already outside the window. Don't rewrite a pruned replay.
+	}
 	path := filepath.Join(dir, name)
-	old, err := readRecoveryFile(path)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
+	if exists {
+		old, err := readRecoveryFile(path)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(old, raw) {
+			return errors.New("controlws: damaged mirror entry")
+		}
+	} else {
 		if err := persistBytesAtomic0600(path, raw); err != nil {
 			return err
 		}
-	case err != nil:
-		return err
-	case !bytes.Equal(old, raw):
-		return errors.New("controlws: damaged mirror entry")
 	}
-	names, err := mirrorNames(dir)
-	if err != nil || len(names) <= 32 {
-		return err
+	return c.pruneMirror(obsolete)
+}
+
+func (c *ControlClient) pruneMirror(obsolete []string) error {
+	dir := c.cfg.Recovery.MirrorDir
+	if len(obsolete) == 0 {
+		return nil
 	}
-	// Never prune an unrecognized or damaged file. It might contain the
-	// only copy of a revocation. The Rust reader also fails closed here.
-	for _, n := range names[:len(names)-32] {
+	for _, n := range obsolete {
+		// Never discard an unrecognized or damaged entry.
 		if _, _, err := c.checkMirrorEntry(n); err != nil {
 			return err
 		}
@@ -225,11 +332,14 @@ func (c *ControlClient) MirrorSnapshot() (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(names) == 0 || len(names) > 32 {
+	if len(names) == 0 || len(names) > maxMirrorFiles || len(mirrorObsolete(names)) != 0 {
 		return nil, errors.New("controlws: incomplete mirror")
 	}
 	files := make(map[string][]byte, len(names))
 	var latest recoveryBundle
+	_, floor := c.cfg.Verifier.signedState()
+	epoch := fmt.Sprintf("%020d", floor.TrustEpoch)
+	var authorities mirrorAuthorities
 	for _, name := range names {
 		raw, b, err := c.checkMirrorEntry(name)
 		if err != nil {
@@ -237,10 +347,15 @@ func (c *ControlClient) MirrorSnapshot() (map[string][]byte, error) {
 		}
 		files[name] = raw
 		latest = b
+		authorities.observe(epoch, name)
 	}
-	_, floor := c.cfg.Verifier.signedState()
+	want := c.delivery.mirrorExpected
+	if authorities.current < want.current || authorities.prior < want.prior {
+		return nil, errors.New("controlws: mirror missing Worker authority state")
+	}
 	if floor.Recovery == nil || latest.Projection.SignatureHex != floor.Recovery.Signature {
 		return nil, errors.New("controlws: mirror differs from durable projection")
 	}
+	c.delivery.mirrorExpected = authorities
 	return files, nil
 }

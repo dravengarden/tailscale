@@ -989,7 +989,8 @@ func (c *ControlClient) handleServerMessage(data []byte) bool {
 	switch msg.Type {
 	case "projection":
 		err := c.applyProjection(msg, now, true)
-		if c.delivery != nil {
+		mirrored := errors.Is(err, ErrRollbackRejected) && c.mirrorWorkerRollback(msg.Envelope, now)
+		if c.delivery != nil && !mirrored {
 			c.mu.Lock()
 			c.sessionReady = err == nil && c.activeConn != nil
 			c.mu.Unlock()

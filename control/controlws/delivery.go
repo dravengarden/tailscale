@@ -24,14 +24,15 @@ const maxUpload = 16 << 10
 // deliveryState is protected by applyMu. The self certificate is shared with
 // the Worker writer under certMu so the two transports cannot fork key_seq.
 type deliveryState struct {
-	server     atomic.Pointer[http.Server]
-	local      netip.AddrPort
-	now        func() time.Time
-	lastWorker time.Time
-	self       *SignedEnvelope
-	node       key.NodePublic
-	disco      key.DiscoPublic
-	issued     uint64
+	server         atomic.Pointer[http.Server]
+	local          netip.AddrPort
+	now            func() time.Time
+	lastWorker     time.Time
+	mirrorExpected mirrorAuthorities
+	self           *SignedEnvelope
+	node           key.NodePublic
+	disco          key.DiscoPublic
+	issued         uint64
 }
 
 func (c *ControlClient) now() time.Time {
