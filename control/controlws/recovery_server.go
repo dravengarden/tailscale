@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/sagernet/tailscale/net/tsaddr"
@@ -50,6 +51,55 @@ func (c *ControlClient) canServe(addr netip.AddrPort, now time.Time) bool {
 		c.cfg.Verifier.LkgStatus(uint64(now.UnixMilli()), now) == LkgActive
 }
 
+// Limit idle connections before parsing any HTTP. The outer listener
+// bounds the total and the size of this map, including unknown sources.
+type sourceListener struct {
+	net.Listener
+	mu     sync.Mutex
+	active map[netip.Addr]int
+}
+
+type sourceConn struct {
+	net.Conn
+	release func()
+}
+
+func (c *sourceConn) Close() error {
+	defer c.release()
+	return c.Conn.Close()
+}
+
+func (l *sourceListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		remote, err := netip.ParseAddrPort(conn.RemoteAddr().String())
+		if err != nil {
+			conn.Close()
+			continue
+		}
+		ip := remote.Addr().Unmap().WithZone("")
+		l.mu.Lock()
+		if l.active[ip] >= 2 {
+			l.mu.Unlock()
+			conn.Close()
+			continue
+		}
+		l.active[ip]++
+		l.mu.Unlock()
+		return &sourceConn{conn, sync.OnceFunc(func() {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.active[ip]--
+			if l.active[ip] == 0 {
+				delete(l.active, ip)
+			}
+		})}, nil
+	}
+}
+
 // ServeRecovery takes ownership of ln, an exact-IP tailnet listener supplied
 // by Hawk's tsnet.Server. It blocks until the listener closes or service stops.
 func (c *ControlClient) ServeRecovery(ln net.Listener) error {
@@ -64,7 +114,7 @@ func (c *ControlClient) ServeRecovery(ln net.Listener) error {
 		return ErrRecoveryDisabled
 	}
 	h := &recoveryHandler{c: c, local: addr, byPeer: make(map[string]requestWindow)}
-	s := &http.Server{Handler: h, ReadTimeout: recoveryTimeout, WriteTimeout: recoveryTimeout,
+	s := &http.Server{Handler: h, ReadHeaderTimeout: time.Second, ReadTimeout: recoveryTimeout, WriteTimeout: recoveryTimeout,
 		MaxHeaderBytes: 8 << 10, DisableGeneralOptionsHandler: true}
 	s.SetKeepAlivesEnabled(false)
 	c.delivery.server.Store(s)
@@ -72,7 +122,8 @@ func (c *ControlClient) ServeRecovery(ln net.Listener) error {
 	c.checkListenerLocked()
 	c.applyMu.Unlock()
 	stop := context.AfterFunc(c.ctx, func() { s.Close() })
-	err = s.Serve(netutil.LimitListener(ln, 8))
+	sources := &sourceListener{Listener: ln, active: make(map[netip.Addr]int)}
+	err = s.Serve(netutil.LimitListener(sources, 8))
 	stop()
 	s.Close()
 	c.applyMu.Lock()
@@ -120,9 +171,6 @@ type recoveryHandler struct {
 func (h *recoveryHandler) authorize(remote netip.Addr, charge bool) (string, int) {
 	c := h.c
 	now := c.now()
-	if charge && !h.global.allow(now, time.Second, 20) {
-		return "", http.StatusTooManyRequests
-	}
 	if !c.canServe(h.local, now) {
 		return "", http.StatusForbidden
 	}
@@ -138,7 +186,7 @@ func (h *recoveryHandler) authorize(remote netip.Addr, charge bool) (string, int
 	}
 	if charge {
 		w := h.byPeer[id]
-		if !w.allow(now, time.Minute, 8) {
+		if !w.allow(now, time.Minute, 8) || !h.global.allow(now, time.Second, 20) {
 			return "", http.StatusTooManyRequests
 		}
 		h.byPeer[id] = w

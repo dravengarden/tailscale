@@ -193,11 +193,18 @@ func TestHawkLimitsAndIdentity(t *testing.T) {
 	for range 2 {
 		req(peer, "GET", "/runtime_snapshot", nil, 200)
 	}
-	req(peer, "GET", "/bundle", nil, 429)
+	for range 25 {
+		req(peer, "GET", "/bundle", nil, 429)
+	}
+	if h.global.count != 8 {
+		t.Errorf("over-budget requests charged globally: %d", h.global.count)
+	}
 	now = now.Add(time.Minute)
 	for range 20 {
 		req("192.0.2.1", "GET", "/bundle", nil, 403)
 	}
+	req(peer, "GET", "/bundle", nil, 200)
+	h.global.count = 20
 	req(peer, "GET", "/bundle", nil, 429)
 	now = now.Add(time.Second)
 	f.proj.PolicyRevision++
