@@ -67,6 +67,11 @@ func (f *cacheFixture) client(t *testing.T) *ControlClient {
 	return c
 }
 
+func (c *ControlClient) handleServerMessage(data []byte) bool {
+	accepted, _ := c.handleWorkerMessage(data)
+	return accepted
+}
+
 func deliver(t *testing.T, c *ControlClient, m controlServerMsg) {
 	t.Helper()
 	raw, err := json.Marshal(m)

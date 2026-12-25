@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"net/netip"
 	"os"
@@ -50,6 +51,7 @@ const (
 )
 
 var (
+	errRefreshWorkerPeers  = errors.New("controlws: reconnecting for a fresh Worker peer snapshot after adoption")
 	ErrControlRevoked      = errors.New("controlws: device revoked by control plane (4003)")
 	ErrControlUnauthorized = errors.New("controlws: device credentials rejected by edge/control (401)")
 	ErrKeepaliveTimeout    = errors.New("controlws: keepalive pong timeout")
@@ -134,6 +136,8 @@ type ControlClient struct {
 	closed             bool
 	lkgFailedClosed    bool
 	sessionReady       bool
+	sessionBelowFloor  bool // scoped to activeConn
+	awaitingSnapshot   bool // survives reconnect until the new initial list is processed
 	activeConn         *websocket.Conn
 	activeWriteMu      sync.Mutex
 	nodePriv           key.NodePrivate
@@ -403,7 +407,7 @@ func (c *ControlClient) SetIPForwardingBroken(_ bool) {}
 func (c *ControlClient) Connected() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.activeConn != nil && c.sessionReady && !c.revoked && !c.closed && !c.lkgFailedClosed && c.lastNetMap != nil
+	return c.activeConn != nil && c.sessionReady && !c.awaitingSnapshot && !c.revoked && !c.closed && !c.lkgFailedClosed && c.lastNetMap != nil
 }
 
 // LastNetMap returns the most recently verified and built `*netmap.NetworkMap`.
@@ -496,6 +500,10 @@ func (c *ControlClient) runLoop() {
 			authBackoff = c.unauthorizedMinBackoff
 		}
 		waitFor := backoff
+		if errors.Is(err, errRefreshWorkerPeers) {
+			// Adoption is broadcast to the whole fleet at once.
+			waitFor += rand.N(backoff)
+		}
 		if errors.Is(err, ErrControlUnauthorized) {
 			// Avoid hammering the Edge every 30s with an expired DeviceCert;
 			// back off up to 15m and re-check disk in case an operator refreshed it.
@@ -643,6 +651,7 @@ func (c *ControlClient) runOneSession() (bool, error) {
 	c.mu.Lock()
 	c.activeConn = conn
 	c.sessionReady = false
+	c.sessionBelowFloor = false
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
@@ -792,7 +801,11 @@ func (c *ControlClient) runOneSession() (bool, error) {
 			}
 			continue
 		}
-		if c.handleServerMessage(data) {
+		accepted, refresh := c.handleWorkerMessage(data)
+		if refresh {
+			return true, errRefreshWorkerPeers
+		}
+		if accepted {
 			sessionHealthy.Store(true)
 		}
 	}
@@ -978,9 +991,21 @@ func (c *ControlClient) sendRuntimeUpdate(ctx context.Context, conn *websocket.C
 	return nil
 }
 
-func (c *ControlClient) handleServerMessage(data []byte) bool {
+// Only a compatible projection can end a below-floor session. Take
+// the reconnect decision under the same lock as poll and file import.
+func (c *ControlClient) handleWorkerMessage(data []byte) (accepted, refresh bool) {
 	c.applyMu.Lock()
 	defer c.applyMu.Unlock()
+	accepted = c.handleServerMessageLocked(data)
+	if accepted {
+		c.mu.Lock()
+		refresh = c.sessionBelowFloor
+		c.mu.Unlock()
+	}
+	return accepted, refresh
+}
+
+func (c *ControlClient) handleServerMessageLocked(data []byte) bool {
 	if c.delivery != nil && !c.usable() {
 		return false
 	}
@@ -994,9 +1019,15 @@ func (c *ControlClient) handleServerMessage(data []byte) bool {
 	case "projection":
 		err := c.applyProjection(msg, now, true)
 		mirrored := errors.Is(err, ErrRollbackRejected) && c.mirrorWorkerRollback(msg.Envelope, now)
-		if c.delivery != nil && !mirrored {
+		if c.delivery != nil {
 			c.mu.Lock()
-			c.sessionReady = err == nil && c.activeConn != nil
+			if !mirrored {
+				c.sessionReady = err == nil && c.activeConn != nil && !c.sessionBelowFloor
+			}
+			if errors.Is(err, ErrRollbackRejected) && c.activeConn != nil && !c.sessionReady {
+				c.sessionBelowFloor = true
+				c.awaitingSnapshot = true
+			}
 			c.mu.Unlock()
 			if err == nil {
 				c.delivery.lastWorker = now
@@ -1024,7 +1055,17 @@ func (c *ControlClient) handleServerMessage(data []byte) bool {
 			}
 			c.delivery.lastWorker = now
 		}
-		_ = c.applyRuntimes(msg.Runtimes, now, runtimeWorker)
+		if err := c.applyRuntimes(msg.Runtimes, now, runtimeWorker); err == nil && c.delivery != nil {
+			// The Worker omits empty snapshots. It echoes our initial
+			// runtime_update after sending any nonempty snapshot.
+			_, self := c.cfg.Edge.Credentials()
+			if (msg.Type == "runtime_snapshot" && msg.Runtimes != nil) ||
+				(msg.Type == "runtime_update" && msg.Runtime != nil && msg.Runtime.StableID == self.StableID) {
+				c.mu.Lock()
+				c.awaitingSnapshot = false
+				c.mu.Unlock()
+			}
+		}
 	case "device_cert":
 		if msg.Envelope == nil {
 			return false

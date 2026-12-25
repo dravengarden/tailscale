@@ -266,23 +266,29 @@ func TestRecoverySchedule(t *testing.T) {
 
 func TestWorkerSocketBelowRecoveryFloor(t *testing.T) {
 	f := newCacheFixture(t)
+	other := f.proj.Devices[1]
+	other.StableID, other.IPv4 = "existing", "100.64.10.3"
+	f.proj.Devices = append(f.proj.Devices, other)
 	_, sk, _ := ed25519.GenerateKey(nil)
 	p := f.proj
 	p.TrustEpoch, p.PolicyRevision = 2, 2
-	b := signRecovery(t, f, p, sk)
 	c := recoveryClient(t, f, RecoveryConfig{HawkID: "peer"})
-	if err := c.ImportRecovery(encoded(t, b)); err != nil {
+	if err := c.ImportRecovery(encoded(t, signRecovery(t, f, p, sk))); err != nil {
 		t.Fatal(err)
 	}
-	// The first Worker projection after reconnect is valid but behind Hawk.
-	// Keep the same socket open for the eventual adoption broadcast.
+	deliver(t, c, controlServerMsg{Type: "runtime_update", Runtime: testRuntime(t, f, "existing", 1, f.now, 0)})
 	old := encoded(t, authorityMessage(t, f))
 	p.PolicyRevision++
 	p.RevokedStableIDs = []string{"lost"}
 	correction := signRecovery(t, f, p, sk)
 	adopted := encoded(t, controlServerMsg{Type: "projection", Envelope: correction.Projection, Delegation: correction.Delegation})
-	proceed := make(chan struct{})
-	pongs := make(chan struct{}, 2)
+	stale := encoded(t, controlServerMsg{Type: "runtime_snapshot", Runtimes: []*NodeRuntime{&f.rt}})
+	dropped := encoded(t, controlServerMsg{Type: "runtime_update", Runtime: testRuntime(t, f, "peer", 2, f.now, 0)})
+	fresh := encoded(t, controlServerMsg{Type: "runtime_snapshot", Runtimes: []*NodeRuntime{testRuntime(t, f, "peer", 3, f.now, 0)}})
+
+	var sockets atomic.Int32
+	proceed := make(chan struct{}, 4)
+	pongs := make(chan struct{}, 8)
 	c.cfg.OnKeepalivePong = func() { pongs <- struct{}{} }
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/edge/challenge" {
@@ -294,50 +300,92 @@ func TestWorkerSocketBelowRecoveryFloor(t *testing.T) {
 			return
 		}
 		defer ws.CloseNow()
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
-		if _, _, err := ws.Read(ctx); err != nil {
+		_, own, err := ws.Read(ctx)
+		if err != nil {
 			return
 		}
-		for _, msg := range [][]byte{old, adopted} {
-			if err := ws.Write(ctx, websocket.MessageText, msg); err != nil {
-				return
+		send := func(messages ...[]byte) bool {
+			for _, msg := range messages {
+				if ws.Write(ctx, websocket.MessageText, msg) != nil {
+					return false
+				}
 			}
-			if err := ws.Write(ctx, websocket.MessageText, []byte("pong")); err != nil {
-				return
+			return true
+		}
+		step := func(messages ...[]byte) bool {
+			if !send(messages...) || !send([]byte("pong")) {
+				return false
 			}
 			select {
 			case <-proceed:
+				return true
 			case <-ctx.Done():
+				return false
+			}
+		}
+		switch sockets.Add(1) {
+		case 1:
+			if !step(old, stale, dropped) {
+				return
+			}
+			send(adopted)
+		case 2:
+			if !step(adopted) || !step(fresh, adopted, adopted) || !step(old, stale) {
+				return
+			}
+			send(adopted)
+		case 3:
+			// Worker omits an empty snapshot. Its own-runtime echo
+			// follows the initial projection and any nonempty snapshot.
+			send(adopted, own, []byte("pong"))
+		default:
+			t.Error("unexpected extra reconnect")
+		}
+		for {
+			if _, _, err := ws.Read(ctx); err != nil {
 				return
 			}
 		}
-		ws.Read(ctx)
 	}))
 	defer s.Close()
 	f.edge.BaseURL = s.URL
 	c.Start()
 	defer c.Shutdown()
-	wait := func() {
+	wait := func(n int32, ready bool, peers int) {
 		t.Helper()
 		select {
 		case <-pongs:
 		case <-time.After(4 * time.Second):
-			t.Fatal("no Worker response")
+			t.Fatalf("waiting for socket %d: sockets=%d connected=%v peers=%d", n, sockets.Load(), c.Connected(), len(c.LastNetMap().Peers))
+		}
+		if sockets.Load() != n || c.Connected() != ready || len(c.LastNetMap().Peers) != peers {
+			t.Fatalf("sockets=%d connected=%v peers=%d, want %d %v %d", sockets.Load(), c.Connected(), len(c.LastNetMap().Peers), n, ready, peers)
 		}
 	}
-	wait()
-	if c.Connected() || c.cfg.Verifier.ActiveProjection().TrustEpoch != 2 {
-		t.Fatal("incompatible Worker counted as healthy")
-	}
+	wait(1, false, 1)
 	if err := c.ImportRecovery(encoded(t, correction)); err != nil {
 		t.Fatal(err)
 	}
-	close(proceed)
-	wait()
-	if !c.Connected() || c.cfg.Verifier.ActiveProjection().PolicyRevision != 3 {
-		t.Fatal("Worker adoption did not restore control")
+	start := time.Now()
+	proceed <- struct{}{}
+	wait(2, false, 1)
+	if time.Since(start) < 500*time.Millisecond {
+		t.Fatal("skipped reconnect backoff")
 	}
+	proceed <- struct{}{}
+	wait(2, true, 2)
+	c.mu.Lock()
+	peer := c.verifiedPeers["peer"]
+	c.mu.Unlock()
+	if peer == nil || peer.KeySeq != 3 {
+		t.Fatal("did not obtain fresh peer keys")
+	}
+	proceed <- struct{}{}
+	wait(2, false, 2)
+	proceed <- struct{}{}
+	wait(3, true, 2)
 }
 
 func TestRecoveryListenerBoundary(t *testing.T) {

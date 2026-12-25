@@ -224,6 +224,11 @@ func (c *ControlClient) applyProjection(msg controlServerMsg, now time.Time, wor
 	c.mu.Lock()
 	c.lkgFailedClosed = false
 	if !worker {
+		// A local recovery can overtake an already healthy socket.
+		if c.sessionReady && c.activeConn != nil {
+			c.sessionBelowFloor = true
+			c.awaitingSnapshot = true
+		}
 		c.sessionReady = false
 	}
 	c.mu.Unlock()
