@@ -137,7 +137,7 @@ func (cv *ClientVerifier) loadCache(self *DeviceCert, now time.Time, telemetry *
 	}
 	// Stage all verification without disk writes or changes to live state.
 	// Grace only preserves existing sessions. A restart has none.
-	tmp := &ClientVerifier{authorityPub: cv.authorityPub, offlineRootPub: cv.offlineRootPub, monotonic: cv.monotonic}
+	tmp := &ClientVerifier{trackRecovery: cv.trackRecovery, authorityPub: cv.authorityPub, offlineRootPub: cv.offlineRootPub, monotonic: cv.monotonic}
 	tmp.monotonic.PeerKeySeqs = maps.Clone(cv.monotonic.PeerKeySeqs)
 	ms := uint64(now.UnixMilli())
 	p, err := tmp.verifyProjectionLocked(file.Projection, file.Delegation, ms, now, true)
@@ -184,6 +184,14 @@ func (cv *ClientVerifier) loadCache(self *DeviceCert, now time.Time, telemetry *
 		telemetry.cachePeersSkipped.Add(uint64(skipped))
 		telemetry.emitJSONL("control_cache_peers_skipped", map[string]any{"count": skipped})
 	}
+	if cv.trackRecovery && cv.monotonic.Recovery == nil {
+		next := cv.monotonic
+		next.Recovery = tmp.monotonic.Recovery
+		if err := persistFileAtomic0600(cv.storePath, next); err != nil {
+			return nil, nil, err
+		}
+		cv.monotonic = next
+	}
 	cv.active, cv.activeEnvelope, cv.delegation = tmp.active, tmp.activeEnvelope, tmp.delegation
 	cv.acceptedAt, cv.acceptedLeaseMs = tmp.acceptedAt, tmp.acceptedLeaseMs
 	return p, peers, nil
@@ -197,6 +205,8 @@ func (c *ControlClient) cacheError(op string, err error) {
 }
 
 func (c *ControlClient) restoreCache() {
+	c.applyMu.Lock()
+	defer c.applyMu.Unlock()
 	if c.cfg.Verifier.storePath == "" {
 		return
 	}
@@ -211,5 +221,6 @@ func (c *ControlClient) restoreCache() {
 	c.mu.Lock()
 	c.verifiedPeers = peers
 	c.mu.Unlock()
+	c.mirrorActive()
 	c.rebuildAndPublish(p)
 }

@@ -59,21 +59,22 @@ var (
 // ControlClientConfig configures a Cloudflare `ControlPlaneDO` WebSocket
 // `controlclient.Client` implementation.
 type ControlClientConfig struct {
-	Edge                   *EdgeClient
-	Verifier               *ClientVerifier
-	Telemetry              *TelemetryRecorder
-	KeepaliveInterval      time.Duration
-	KeepaliveTimeout       time.Duration
-	RefreshRetryCooldown   time.Duration
-	EndpointDebounce       time.Duration
+	Recovery                *RecoveryConfig
+	Edge                    *EdgeClient
+	Verifier                *ClientVerifier
+	Telemetry               *TelemetryRecorder
+	KeepaliveInterval       time.Duration
+	KeepaliveTimeout        time.Duration
+	RefreshRetryCooldown    time.Duration
+	EndpointDebounce        time.Duration
 	UnauthorizedMinBackoff  time.Duration
 	UnauthorizedMaxBackoff  time.Duration
 	BackoffLkgCheckInterval time.Duration
 	DeviceCertPath          string
-	NodePrivate          key.NodePrivate
-	DiscoPublic          key.DiscoPublic
-	MachinePublic        key.MachinePublic
-	SelfHomeDERP         int
+	NodePrivate             key.NodePrivate
+	DiscoPublic             key.DiscoPublic
+	MachinePublic           key.MachinePublic
+	SelfHomeDERP            int
 	// OnNetMap is an optional callback invoked alongside Observer.SetControlClientStatus
 	// (useful for shadow mode observers and integration tests).
 	OnNetMap func(*netmap.NetworkMap)
@@ -107,14 +108,14 @@ type publishedRuntimeSnapshot struct {
 }
 
 type ControlClient struct {
-	id                   int64
-	cfg                  ControlClientConfig
-	opts                 controlclient.Options
-	logf                 logger.Logf
-	keepalive              time.Duration
-	keepaliveTimeout       time.Duration
-	refreshRetryCooldown   time.Duration
-	endpointDebounce       time.Duration
+	id                      int64
+	cfg                     ControlClientConfig
+	opts                    controlclient.Options
+	logf                    logger.Logf
+	keepalive               time.Duration
+	keepaliveTimeout        time.Duration
+	refreshRetryCooldown    time.Duration
+	endpointDebounce        time.Duration
 	unauthorizedMinBackoff  time.Duration
 	unauthorizedMaxBackoff  time.Duration
 	backoffLkgCheckInterval time.Duration
@@ -123,6 +124,7 @@ type ControlClient struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
+	applyMu            sync.Mutex // serializes control, recovery and cache commits
 	mu                 sync.Mutex
 	started            bool
 	paused             bool
@@ -164,6 +166,16 @@ func NewControlClient(opts controlclient.Options, cfg ControlClientConfig) (*Con
 	}
 	if cfg.Verifier == nil {
 		return nil, errors.New("controlws: ClientVerifier is required")
+	}
+	if cfg.Recovery != nil {
+		rc := *cfg.Recovery
+		if rc.HawkID == "" || cfg.Verifier.storePath == "" || (rc.HawkID != parsedCert.StableID && (rc.MirrorDir != "" || rc.PublicationDir != "")) {
+			return nil, errors.New("controlws: invalid recovery configuration")
+		}
+		cfg.Recovery = &rc
+		cfg.Verifier.mu.Lock()
+		cfg.Verifier.trackRecovery = true
+		cfg.Verifier.mu.Unlock()
 	}
 	nodePriv := cfg.NodePrivate
 	if nodePriv.IsZero() && !opts.Persist.PrivateNodeKey.IsZero() {
@@ -237,18 +249,18 @@ func NewControlClient(opts controlclient.Options, cfg ControlClientConfig) (*Con
 		unauthorizedMinBackoff:  unauthMin,
 		unauthorizedMaxBackoff:  unauthMax,
 		backoffLkgCheckInterval: lkgCheckInterval,
-		ctx:                  ctx,
-		cancel:               cancel,
-		done:                 make(chan struct{}),
-		paused:               opts.StartPaused,
-		nodePriv:             nodePriv,
-		discoPub:             discoPub,
-		machinePub:           machinePub,
-		selfHomeDERP:         cfg.SelfHomeDERP,
-		verifiedPeers:        make(map[string]*VerifiedPeerRuntime),
-		updateNotifyCh:       make(chan struct{}, 1),
-		maintNotifyCh:        make(chan struct{}, 1),
-		unpauseNotifyCh:      make(chan struct{}, 1),
+		ctx:                     ctx,
+		cancel:                  cancel,
+		done:                    make(chan struct{}),
+		paused:                  opts.StartPaused,
+		nodePriv:                nodePriv,
+		discoPub:                discoPub,
+		machinePub:              machinePub,
+		selfHomeDERP:            cfg.SelfHomeDERP,
+		verifiedPeers:           make(map[string]*VerifiedPeerRuntime),
+		updateNotifyCh:          make(chan struct{}, 1),
+		maintNotifyCh:           make(chan struct{}, 1),
+		unpauseNotifyCh:         make(chan struct{}, 1),
 	}
 	if !opts.SkipStartForTests {
 		c.Start()
@@ -952,6 +964,8 @@ func (c *ControlClient) sendRuntimeUpdate(ctx context.Context, conn *websocket.C
 }
 
 func (c *ControlClient) handleServerMessage(data []byte) bool {
+	c.applyMu.Lock()
+	defer c.applyMu.Unlock()
 	var msg controlServerMsg
 	if err := json.Unmarshal(data, &msg); err != nil {
 		c.logf("controlws: ignoring malformed server message: %v", err)
@@ -976,6 +990,7 @@ func (c *ControlClient) handleServerMessage(data []byte) bool {
 		if c.cfg.Telemetry != nil {
 			c.cfg.Telemetry.RecordControlProjection(proj.TrustEpoch, proj.PolicyRevision, len(proj.Devices))
 		}
+		c.mirrorActive()
 		c.pruneAndRebuildLocked(proj)
 		c.signalMaintenance()
 		return true

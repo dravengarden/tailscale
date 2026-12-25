@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -46,9 +47,17 @@ type PeerKeyRecord struct {
 	DiscoKeyHex string `json:"disco_key_hex"`
 }
 
+// recoveryFloor keeps revocations independent of the expiring network cache.
+type recoveryFloor struct {
+	Signature     string            `json:"signature"`
+	Revoked       []string          `json:"revoked,omitempty"`
+	MinAuthEpochs map[string]uint64 `json:"min_auth_epochs,omitempty"`
+}
+
 // MonotonicStore is persisted independently of the LKG cache (mode 0600) so
 // deleting the LKG file cannot permit rollback to an older policy revision.
 type MonotonicStore struct {
+	Recovery             *recoveryFloor           `json:"recovery,omitempty"`
 	CacheSHA256          string                   `json:"cache_sha256,omitempty"`
 	TrustEpoch           uint64                   `json:"trust_epoch"`
 	PolicyRevision       uint64                   `json:"policy_revision"`
@@ -150,6 +159,7 @@ type ClientVerifier struct {
 	active          *SecurityProjection
 	activeEnvelope  *SignedEnvelope
 	delegation      *SignedEnvelope
+	trackRecovery   bool
 	acceptedAt      time.Time
 	acceptedLeaseMs uint64
 }
@@ -199,6 +209,9 @@ func (cv *ClientVerifier) VerifyAndCommitProjection(
 // restoring is only set after matching the complete file to the durable
 // commitment. A live recovery message must still advance the revision.
 func (cv *ClientVerifier) verifyProjectionLocked(env, recoveryDelegation *SignedEnvelope, wallNowMs uint64, monoNow time.Time, restoring bool) (*SecurityProjection, error) {
+	if env == nil {
+		return nil, ErrInvalidSignature
+	}
 	var p SecurityProjection
 	if err := decodeStrictJSON(env.Payload, &p); err != nil {
 		return nil, err
@@ -219,6 +232,7 @@ func (cv *ClientVerifier) verifyProjectionLocked(env, recoveryDelegation *Signed
 						(p.PolicyRevision > cv.monotonic.PolicyRevision || (restoring && p.PolicyRevision == cv.monotonic.PolicyRevision)))
 				if del.Version == 1 &&
 					del.TrustEpoch == p.TrustEpoch &&
+					(!cv.trackRecovery || p.NotAfterMs <= del.ExpiresAtMs) &&
 					del.RecoverySignerKeyID == env.SignerKeyID &&
 					epochAllowed &&
 					wallNowMs+MaxClockSkewMs >= del.IssuedAtMs &&
@@ -245,6 +259,33 @@ func (cv *ClientVerifier) verifyProjectionLocked(env, recoveryDelegation *Signed
 		return nil, ErrWallClockRollback
 	}
 
+	if cv.trackRecovery {
+		const maxSafe = 1<<53 - 1
+		if p.TrustEpoch == 0 || p.TrustEpoch > maxSafe || p.PolicyRevision > maxSafe || p.NotAfterMs > maxSafe {
+			return nil, ErrStaleOrClockSkew
+		}
+		for _, n := range p.MinAuthEpochs {
+			if n > maxSafe {
+				return nil, ErrStaleOrClockSkew
+			}
+		}
+		if verifiedByRecovery && !restoring && p.PolicyRevision <= cv.monotonic.PolicyRevision {
+			return nil, ErrRollbackRejected
+		}
+		if floor := cv.monotonic.Recovery; floor != nil {
+			for _, id := range floor.Revoked {
+				if !slices.Contains(p.RevokedStableIDs, id) {
+					return nil, ErrRollbackRejected
+				}
+			}
+			for id, n := range floor.MinAuthEpochs {
+				if p.MinAuthEpochs[id] < n {
+					return nil, ErrRollbackRejected
+				}
+			}
+		}
+	}
+
 	isNewerFreshness := cv.active == nil ||
 		p.TrustEpoch > cv.active.TrustEpoch ||
 		(p.TrustEpoch == cv.active.TrustEpoch && p.PolicyRevision > cv.active.PolicyRevision) ||
@@ -266,6 +307,12 @@ func (cv *ClientVerifier) verifyProjectionLocked(env, recoveryDelegation *Signed
 		next.LastVerifiedServerMs == cv.monotonic.LastVerifiedServerMs {
 		cp := *cv.active
 		return &cp, nil
+	}
+	if cv.trackRecovery {
+		if !isNewerFreshness && !bytes.Equal(cv.activeEnvelope.Payload, env.Payload) {
+			return nil, ErrRollbackRejected
+		}
+		next.Recovery = &recoveryFloor{Signature: env.SignatureHex, Revoked: p.RevokedStableIDs, MinAuthEpochs: p.MinAuthEpochs}
 	}
 	if !restoring && cv.storePath != "" {
 		next.CacheSHA256 = ""
