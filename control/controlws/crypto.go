@@ -291,6 +291,11 @@ func (cv *ClientVerifier) verifyProjectionLocked(env, recoveryDelegation *Signed
 		(p.TrustEpoch == cv.active.TrustEpoch && p.PolicyRevision > cv.active.PolicyRevision) ||
 		(p.IssuedAtMs > cv.active.IssuedAtMs && p.NotAfterMs > cv.active.NotAfterMs)
 
+	// Adoption and repeated authority messages cannot renew an expired
+	// monotonic lease even if the wall clock still accepts the signature.
+	if !isNewerFreshness && cv.lkgStatusLocked(wallNowMs, monoNow) != LkgActive {
+		return nil, ErrStaleOrClockSkew
+	}
 	next := cv.monotonic
 	next.TrustEpoch = p.TrustEpoch
 	next.PolicyRevision = p.PolicyRevision
@@ -350,7 +355,10 @@ func (cv *ClientVerifier) verifyProjectionLocked(env, recoveryDelegation *Signed
 func (cv *ClientVerifier) LkgStatus(wallNowMs uint64, monoNow time.Time) LkgStatus {
 	cv.mu.Lock()
 	defer cv.mu.Unlock()
+	return cv.lkgStatusLocked(wallNowMs, monoNow)
+}
 
+func (cv *ClientVerifier) lkgStatusLocked(wallNowMs uint64, monoNow time.Time) LkgStatus {
 	if cv.active == nil {
 		return LkgFailClosed
 	}

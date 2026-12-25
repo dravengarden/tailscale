@@ -193,7 +193,7 @@ func (c *ControlClient) applyProjection(msg controlServerMsg, now time.Time, wor
 	if c.delivery != nil {
 		active, _ := cv.signedState()
 		if active.Projection != nil && sameEnvelope(active.Projection, msg.Envelope) && sameEnvelope(active.Delegation, msg.Delegation) {
-			if cv.LkgStatus(ms, now) != LkgActive {
+			if c.enforceLeaseLocked(ms, now) != LkgActive {
 				return ErrStaleOrClockSkew
 			}
 			return nil
@@ -201,7 +201,13 @@ func (c *ControlClient) applyProjection(msg controlServerMsg, now time.Time, wor
 	}
 	proj, err := cv.VerifyAndCommitProjection(msg.Envelope, msg.Delegation, ms, now)
 	if err != nil {
+		if errors.Is(err, ErrStaleOrClockSkew) && cv.ActiveProjection() != nil {
+			c.enforceLeaseLocked(ms, now)
+		}
 		return err
+	}
+	if c.enforceLeaseLocked(ms, now) != LkgActive {
+		return ErrStaleOrClockSkew
 	}
 	c.mirrorActive()
 	c.checkListenerLocked()
