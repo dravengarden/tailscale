@@ -653,6 +653,7 @@ func (c *ControlClient) runOneSession() (bool, error) {
 	c.sessionReady = false
 	c.sessionBelowFloor = false
 	c.mu.Unlock()
+	refreshPeers := false
 	defer func() {
 		c.mu.Lock()
 		if c.activeConn == conn {
@@ -660,6 +661,12 @@ func (c *ControlClient) runOneSession() (bool, error) {
 			c.sessionReady = false
 		}
 		c.mu.Unlock()
+		if refreshPeers {
+			// Close waits up to 5 s for the Worker's close frame. The
+			// device lacks peers until it has reconnected, so do not wait.
+			go conn.Close(websocket.StatusNormalClosure, "refresh")
+			return
+		}
 		_ = conn.Close(websocket.StatusNormalClosure, "session end")
 	}()
 
@@ -803,6 +810,7 @@ func (c *ControlClient) runOneSession() (bool, error) {
 		}
 		accepted, refresh := c.handleWorkerMessage(data)
 		if refresh {
+			refreshPeers = true
 			return true, errRefreshWorkerPeers
 		}
 		if accepted {

@@ -291,6 +291,7 @@ func TestWorkerSocketBelowRecoveryFloor(t *testing.T) {
 
 	var sockets atomic.Int32
 	proceed := make(chan struct{}, 4)
+	release := make(chan struct{})
 	pongs := make(chan struct{}, 8)
 	c.cfg.OnKeepalivePong = func() { pongs <- struct{}{} }
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -334,6 +335,10 @@ func TestWorkerSocketBelowRecoveryFloor(t *testing.T) {
 				return
 			}
 			send(adopted)
+			// The Worker may never answer the close frame. That must not
+			// delay the reconnect.
+			<-release
+			return
 		case 2:
 			if !step(adopted) || !step(fresh, adopted, adopted) || !step(old, stale) {
 				return
@@ -353,6 +358,7 @@ func TestWorkerSocketBelowRecoveryFloor(t *testing.T) {
 		}
 	}))
 	defer s.Close()
+	defer close(release)
 	f.edge.BaseURL = s.URL
 	c.Start()
 	defer c.Shutdown()
