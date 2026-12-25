@@ -87,7 +87,14 @@ func (c *ControlClient) recoveryStep(ctx context.Context) error {
 		}
 	}
 	c.applyMu.Lock()
-	if c.cfg.Verifier.ActiveProjection() == nil || !c.usable() {
+	if !c.usable() {
+		c.applyMu.Unlock()
+		return publicationErr
+	}
+	// A Worker history write may need repair even when a crash left
+	// only the durable floor and no active projection.
+	c.retryPersistence()
+	if c.cfg.Verifier.ActiveProjection() == nil {
 		c.applyMu.Unlock()
 		return publicationErr
 	}

@@ -207,7 +207,8 @@ func (cv *ClientVerifier) VerifyAndCommitProjection(
 }
 
 // restoring is only set after matching the complete file to the durable
-// commitment. A live recovery message must still advance the revision.
+// commitment. A cold verifier can also repair an interrupted cache write
+// from the exact recovery signature committed in the durable floor.
 func (cv *ClientVerifier) verifyProjectionLocked(env, recoveryDelegation *SignedEnvelope, wallNowMs uint64, monoNow time.Time, restoring bool) (*SecurityProjection, error) {
 	if env == nil {
 		return nil, ErrInvalidSignature
@@ -220,6 +221,14 @@ func (cv *ClientVerifier) verifyProjectionLocked(env, recoveryDelegation *Signed
 		return nil, ErrStaleOrClockSkew
 	}
 
+	// Do not use restoring for live repair: it would skip persisting the
+	// invalidation of a stale or missing cache. Signature, delegation, clock,
+	// lease, revocation and key checks below still apply.
+	floor := cv.monotonic.Recovery
+	repair := cv.trackRecovery && cv.active == nil && floor != nil &&
+		floor.Signature == env.SignatureHex && p.TrustEpoch == cv.monotonic.TrustEpoch &&
+		p.PolicyRevision == cv.monotonic.PolicyRevision &&
+		cv.monotonic.ActiveRecoveryKeyID != "" && cv.monotonic.ActiveRecoveryKeyID == env.SignerKeyID
 	verifiedByAuthority := VerifyEnvelope(env, DomainProjection, cv.authorityPub) == nil
 	verifiedByRecovery := false
 	if !verifiedByAuthority && recoveryDelegation != nil {
@@ -229,7 +238,7 @@ func (cv *ClientVerifier) verifyProjectionLocked(env, recoveryDelegation *Signed
 				epochAllowed := del.TrustEpoch > cv.monotonic.TrustEpoch ||
 					(del.TrustEpoch == cv.monotonic.TrustEpoch &&
 						cv.monotonic.ActiveRecoveryKeyID == del.RecoverySignerKeyID &&
-						(p.PolicyRevision > cv.monotonic.PolicyRevision || (restoring && p.PolicyRevision == cv.monotonic.PolicyRevision)))
+						(p.PolicyRevision > cv.monotonic.PolicyRevision || repair || (restoring && p.PolicyRevision == cv.monotonic.PolicyRevision)))
 				if del.Version == 1 &&
 					del.TrustEpoch == p.TrustEpoch &&
 					(!cv.trackRecovery || p.NotAfterMs <= del.ExpiresAtMs) &&
@@ -269,7 +278,7 @@ func (cv *ClientVerifier) verifyProjectionLocked(env, recoveryDelegation *Signed
 				return nil, ErrStaleOrClockSkew
 			}
 		}
-		if verifiedByRecovery && !restoring && p.PolicyRevision <= cv.monotonic.PolicyRevision {
+		if verifiedByRecovery && !restoring && !repair && p.PolicyRevision <= cv.monotonic.PolicyRevision {
 			return nil, ErrRollbackRejected
 		}
 		if floor := cv.monotonic.Recovery; floor != nil {
@@ -469,6 +478,10 @@ func persistBytesAtomic0600(path string, data []byte) error {
 		return err
 	}
 	cleanup = false
+	return syncParentDir(dir)
+}
+
+func syncParentDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return fmt.Errorf("open parent dir for fsync: %w", err)

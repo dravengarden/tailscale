@@ -814,7 +814,11 @@ func (c *ControlClient) sendControlTextJSON(ctx context.Context, conn *websocket
 func (c *ControlClient) enforceLkgLease(wallNowMs uint64, monoNow time.Time) LkgStatus {
 	c.applyMu.Lock()
 	defer c.applyMu.Unlock()
-	return c.enforceLeaseLocked(wallNowMs, monoNow)
+	status := c.enforceLeaseLocked(wallNowMs, monoNow)
+	if status == LkgActive && c.usable() {
+		c.retryPersistence()
+	}
+	return status
 }
 
 func (c *ControlClient) enforceLeaseLocked(wallNowMs uint64, monoNow time.Time) LkgStatus {
@@ -1163,15 +1167,8 @@ func (c *ControlClient) rebuildAndPublish(proj *SecurityProjection) {
 
 	c.mu.Lock()
 	c.lastNetMap = nm
-	changed := c.peerCertChanged
-	c.peerCertChanged = false
 	c.mu.Unlock()
-	if err := c.cfg.Verifier.saveCache(peersCopy, changed); err != nil {
-		c.mu.Lock()
-		c.peerCertChanged = true
-		c.mu.Unlock()
-		c.cacheError("save", err)
-	}
+	c.persistCache(peersCopy)
 
 	if c.cfg.OnNetMap != nil {
 		c.cfg.OnNetMap(nm)

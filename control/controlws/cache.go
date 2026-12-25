@@ -88,6 +88,9 @@ func (cv *ClientVerifier) saveCache(peers map[string]*VerifiedPeerRuntime, peerC
 		return err
 	}
 	if err := persistBytesAtomic0600(cv.cachePath(), buf.Bytes()); err != nil {
+		// The new digest is durable, but no cache is known to match it.
+		// Never suppress a retry or re-persist the previous digest.
+		cv.monotonic.CacheSHA256 = ""
 		return err
 	}
 	cv.monotonic = next
@@ -223,4 +226,37 @@ func (c *ControlClient) restoreCache() {
 	c.mu.Unlock()
 	c.mirrorActive()
 	c.rebuildAndPublish(p)
+}
+
+// Both functions run under applyMu. A persistence retry must not publish
+// another network map, allocate peer sequences or restart the lease.
+func (c *ControlClient) persistCache(peers map[string]*VerifiedPeerRuntime) {
+	c.mu.Lock()
+	changed := c.peerCertChanged
+	c.peerCertChanged = false
+	c.mu.Unlock()
+	if err := c.cfg.Verifier.saveCache(peers, changed); err != nil {
+		c.mu.Lock()
+		c.peerCertChanged = true
+		c.mu.Unlock()
+		c.cacheError("save", err)
+	}
+}
+
+func (c *ControlClient) retryPersistence() {
+	if c.delivery != nil {
+		for _, b := range maps.Clone(c.delivery.mirrorPending) {
+			if err := c.writeMirror(b); err != nil {
+				c.cacheError("mirror", err)
+			}
+		}
+	}
+	c.mu.Lock()
+	if !c.peerCertChanged || c.lastNetMap == nil || c.revoked {
+		c.mu.Unlock()
+		return
+	}
+	peers := maps.Clone(c.verifiedPeers)
+	c.mu.Unlock()
+	c.persistCache(peers)
 }

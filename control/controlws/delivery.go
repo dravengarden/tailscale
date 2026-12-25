@@ -29,6 +29,7 @@ type deliveryState struct {
 	now            func() time.Time
 	lastWorker     time.Time
 	mirrorExpected mirrorAuthorities
+	mirrorPending  map[string]recoveryBundle
 	self           *SignedEnvelope
 	node           key.NodePublic
 	disco          key.DiscoPublic
@@ -196,6 +197,7 @@ func (c *ControlClient) applyProjection(msg controlServerMsg, now time.Time, wor
 			if c.enforceLeaseLocked(ms, now) != LkgActive {
 				return ErrStaleOrClockSkew
 			}
+			c.retryPersistence()
 			return nil
 		}
 	}
@@ -313,6 +315,8 @@ func (c *ControlClient) applyRuntimes(rts []*NodeRuntime, now time.Time, source 
 	}
 	if changed {
 		c.rebuildAndPublish(p)
+	} else {
+		c.retryPersistence()
 	}
 	return result
 }

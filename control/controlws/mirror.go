@@ -200,11 +200,11 @@ func mirrorNames(dir string) ([]string, error) {
 	return names, nil // ReadDir sorts the zero-padded signed positions.
 }
 
-func (c *ControlClient) writeMirror(b recoveryBundle) error {
+func (c *ControlClient) writeMirror(b recoveryBundle) (err error) {
 	name, raw, err := b.mirrorRecord()
 	// Remember what the operator needs even if persistence fails. When
 	// recovery advances, the former current authority becomes historical.
-	_, floor := c.cfg.Verifier.signedState()
+	active, floor := c.cfg.Verifier.signedState()
 	epoch := fmt.Sprintf("%020d", floor.TrustEpoch)
 	prev := c.delivery.mirrorExpected
 	var expected mirrorAuthorities
@@ -215,6 +215,27 @@ func (c *ControlClient) writeMirror(b recoveryBundle) error {
 	if err != nil {
 		return err
 	}
+	// Bound failed writes to the live projection and the two authority
+	// records. A newer observation supersedes a pending historical one.
+	d := c.delivery
+	needed := func(n string, entry recoveryBundle) bool {
+		return n == expected.current || n == expected.prior || entry.Projection == active.Projection
+	}
+	for n, entry := range d.mirrorPending {
+		if !needed(n, entry) {
+			delete(d.mirrorPending, n)
+		}
+	}
+	defer func() {
+		if err == nil {
+			delete(d.mirrorPending, name)
+		} else if needed(name, b) {
+			if d.mirrorPending == nil {
+				d.mirrorPending = make(map[string]recoveryBundle)
+			}
+			d.mirrorPending[name] = b
+		}
+	}()
 	dir := c.cfg.Recovery.MirrorDir
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -258,6 +279,12 @@ func (c *ControlClient) writeMirror(b recoveryBundle) error {
 		if !bytes.Equal(old, raw) {
 			return errors.New("controlws: damaged mirror entry")
 		}
+		if _, retry := d.mirrorPending[name]; retry {
+			// A prior rename or prune may have failed its directory sync.
+			if err := syncParentDir(dir); err != nil {
+				return err
+			}
+		}
 	} else {
 		if err := persistBytesAtomic0600(path, raw); err != nil {
 			return err
@@ -280,11 +307,7 @@ func (c *ControlClient) pruneMirror(obsolete []string) error {
 			return err
 		}
 	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	return syncAndCloseDir(d)
+	return syncParentDir(dir)
 }
 
 func (c *ControlClient) checkMirrorEntry(name string) ([]byte, recoveryBundle, error) {
@@ -328,6 +351,9 @@ func (c *ControlClient) MirrorSnapshot() (map[string][]byte, error) {
 	}
 	c.applyMu.Lock()
 	defer c.applyMu.Unlock()
+	if len(c.delivery.mirrorPending) != 0 {
+		return nil, errors.New("controlws: mirror persistence pending")
+	}
 	names, err := mirrorNames(c.cfg.Recovery.MirrorDir)
 	if err != nil {
 		return nil, err
