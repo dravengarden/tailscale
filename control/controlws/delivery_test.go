@@ -11,6 +11,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -190,21 +191,23 @@ func TestHawkLimitsAndIdentity(t *testing.T) {
 	rt.EphemeralKeyCert = &bad
 	req(peer, "POST", "/runtime_update", encoded(t, controlServerMsg{Type: "runtime_update", Runtime: &rt}), 400)
 	req(peer, "POST", "/runtime_update", encoded(t, controlServerMsg{Type: "runtime_update", Runtime: &f.rt}), 204)
-	for range 2 {
+	for range 6 {
 		req(peer, "GET", "/runtime_snapshot", nil, 200)
 	}
 	for range 25 {
 		req(peer, "GET", "/bundle", nil, 429)
 	}
-	if h.global.count != 8 {
-		t.Errorf("over-budget requests charged globally: %d", h.global.count)
+	if got := h.global.TokensAt(now); got != 150-12 {
+		t.Errorf("over-budget requests charged globally: %v tokens left", got)
 	}
 	now = now.Add(time.Minute)
 	for range 20 {
 		req("192.0.2.1", "GET", "/bundle", nil, 403)
 	}
 	req(peer, "GET", "/bundle", nil, 200)
-	h.global.count = 20
+	if !h.global.AllowN(now, 149) {
+		t.Fatal("unauthorized requests charged globally")
+	}
 	req(peer, "GET", "/bundle", nil, 429)
 	now = now.Add(time.Second)
 	f.proj.PolicyRevision++
@@ -438,5 +441,47 @@ func TestBundleDoesNotRenewPeerKeys(t *testing.T) {
 	}
 	if nm := c.LastNetMap(); nm == nil || len(nm.Peers) != 0 {
 		t.Fatal("bundle extended peer key lease")
+	}
+}
+
+// Three polls can straddle the start of a fixed minute by milliseconds.
+// Exercise both ordinary jitter and an entire fleet waking together.
+func TestHawkPollBudget(t *testing.T) {
+	for _, size := range []int{1, 50} {
+		t.Run(fmt.Sprintf("%d", size), func(t *testing.T) {
+			f := newCacheFixture(t)
+			c := recoveryClient(t, f, RecoveryConfig{HawkID: "self", Port: 8723})
+			start := time.UnixMilli(int64(f.now))
+			now := start
+			c.delivery.now = func() time.Time { return now }
+			f.proj.Devices = f.proj.Devices[:1]
+			var ips []netip.Addr
+			for i := range size {
+				id := fmt.Sprintf("dev-%d", i)
+				ip := netip.AddrFrom4([4]byte{100, 64, 10, byte(i + 2)})
+				ips = append(ips, ip)
+				f.proj.Devices = append(f.proj.Devices, AuthoritativeDevice{StableID: id, IPv4: ip.String()})
+			}
+			deliver(t, c, authorityMessage(t, f))
+			for _, d := range f.proj.Devices[1:] {
+				c.verifiedPeers[d.StableID] = &VerifiedPeerRuntime{expiresAtMs: f.now + MaxEphemeralKeyCertTTLMs}
+			}
+			h := recoveryHandler{c: c, local: netip.MustParseAddrPort("100.64.10.1:8723"), byPeer: make(map[string]requestWindow)}
+			for poll, jitter := range []time.Duration{20 * time.Millisecond, 0, 10 * time.Millisecond} {
+				for i, path := range []string{"/bundle", "/runtime_update", "/runtime_snapshot"} {
+					now = start.Add(time.Duration(poll)*recoveryPeriod + jitter + time.Duration(i)*time.Millisecond)
+					for _, ip := range ips {
+						if _, status := h.authorize(ip, true); status != 0 {
+							t.Fatalf("poll %d %s %s refused with %d", poll+1, ip, path, status)
+						}
+					}
+				}
+				if size == 50 {
+					if _, status := h.authorize(ips[0], true); status != 429 {
+						t.Fatal("unbounded global burst")
+					}
+				}
+			}
+		})
 	}
 }

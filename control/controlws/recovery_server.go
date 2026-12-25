@@ -16,6 +16,7 @@ import (
 
 	"github.com/sagernet/tailscale/net/tsaddr"
 	"golang.org/x/net/netutil"
+	"golang.org/x/time/rate"
 )
 
 const recoveryTimeout = 5 * time.Second
@@ -164,7 +165,7 @@ type recoveryHandler struct {
 	c     *ControlClient
 	local netip.AddrPort
 	// Protected by c.applyMu. Only authenticated projection members get entries.
-	global requestWindow
+	global *rate.Limiter
 	byPeer map[string]requestWindow
 }
 
@@ -186,7 +187,12 @@ func (h *recoveryHandler) authorize(remote netip.Addr, charge bool) (string, int
 	}
 	if charge {
 		w := h.byPeer[id]
-		if !w.allow(now, time.Minute, 8) || !h.global.allow(now, time.Second, 20) {
+		// Keep the sustained 20 requests/s limit, with room for a
+		// synchronized three-request poll from all 50 devices.
+		if h.global == nil {
+			h.global = rate.NewLimiter(20, 50*3)
+		}
+		if !w.allow(now, time.Minute, 12) || !h.global.AllowN(now, 1) {
 			return "", http.StatusTooManyRequests
 		}
 		h.byPeer[id] = w
