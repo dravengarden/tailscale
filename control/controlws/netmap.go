@@ -46,6 +46,8 @@ type NodeRuntime struct {
 // VerifiedPeerRuntime holds cryptographically verified runtime WireGuard/Disco
 // keys and endpoints for a peer derived from its AuthoritativeDevice.MachineKeyHex.
 type VerifiedPeerRuntime struct {
+	expiresAtMs   uint64
+	runtime       *NodeRuntime
 	StableID      string
 	Generation    uint64
 	MachineKeyHex string
@@ -152,7 +154,15 @@ func (cv *ClientVerifier) VerifyPeerRuntime(
 	if prev, ok := cv.monotonic.PeerKeySeqs[peerKey]; !ok || prev != rec {
 		cv.monotonic.PeerKeySeqs[peerKey] = rec
 		if cv.storePath != "" {
+			oldHash := cv.monotonic.CacheSHA256
+			cv.monotonic.CacheSHA256 = ""
 			if err := persistFileAtomic0600(cv.storePath, cv.monotonic); err != nil {
+				cv.monotonic.CacheSHA256 = oldHash
+				if ok {
+					cv.monotonic.PeerKeySeqs[peerKey] = prev
+				} else {
+					delete(cv.monotonic.PeerKeySeqs, peerKey)
+				}
 				cv.mu.Unlock()
 				return nil, err
 			}
@@ -168,6 +178,8 @@ func (cv *ClientVerifier) VerifyPeerRuntime(
 	}
 
 	return &VerifiedPeerRuntime{
+		expiresAtMs:   cert.ExpiresAtMs,
+		runtime:       rt,
 		StableID:      dev.StableID,
 		Generation:    dev.Generation,
 		MachineKeyHex: dev.MachineKeyHex,

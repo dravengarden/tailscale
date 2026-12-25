@@ -139,6 +139,7 @@ type ControlClient struct {
 	selfEndpoints      []netip.AddrPort
 	lastPublished      publishedRuntimeSnapshot
 	verifiedPeers      map[string]*VerifiedPeerRuntime
+	peerCertChanged    bool
 	lastNetMap         *netmap.NetworkMap
 	lastProjReqAt      time.Time
 	lastCertReqAt      time.Time
@@ -427,6 +428,7 @@ func (c *ControlClient) runLoop() {
 	const maxBackoff = 30 * time.Second
 	backoff := minBackoff
 	authBackoff := c.unauthorizedMinBackoff
+	first := true
 
 	for {
 		if c.ctx.Err() != nil {
@@ -448,6 +450,11 @@ func (c *ControlClient) runLoop() {
 			}
 		}
 
+		if first {
+			first = false
+			c.restoreCache()
+			continue
+		}
 		sessionStart := time.Now()
 		healthy, err := c.runOneSession()
 		if c.ctx.Err() != nil {
@@ -1053,13 +1060,7 @@ func (c *ControlClient) ingestPeerRuntime(proj *SecurityProjection, rt *NodeRunt
 	if rt == nil || curCert == nil || rt.StableID == curCert.StableID {
 		return false
 	}
-	var dev *AuthoritativeDevice
-	for i := range proj.Devices {
-		if proj.Devices[i].StableID == rt.StableID {
-			dev = &proj.Devices[i]
-			break
-		}
-	}
+	dev := activeDevice(proj, rt.StableID)
 	if dev == nil {
 		return false
 	}
@@ -1069,6 +1070,11 @@ func (c *ControlClient) ingestPeerRuntime(proj *SecurityProjection, rt *NodeRunt
 		return false
 	}
 	c.mu.Lock()
+	// Endpoint-only changes remain live but do not rewrite the signed cache.
+	if prev := c.verifiedPeers[rt.StableID]; prev == nil || prev.runtime == nil ||
+		prev.runtime.EphemeralKeyCert.SignatureHex != rt.EphemeralKeyCert.SignatureHex {
+		c.peerCertChanged = true
+	}
 	c.verifiedPeers[rt.StableID] = verified
 	c.mu.Unlock()
 	return true
@@ -1141,7 +1147,15 @@ func (c *ControlClient) rebuildAndPublish(proj *SecurityProjection) {
 
 	c.mu.Lock()
 	c.lastNetMap = nm
+	changed := c.peerCertChanged
+	c.peerCertChanged = false
 	c.mu.Unlock()
+	if err := c.cfg.Verifier.saveCache(peersCopy, changed); err != nil {
+		c.mu.Lock()
+		c.peerCertChanged = true
+		c.mu.Unlock()
+		c.cacheError("save", err)
+	}
 
 	if c.cfg.OnNetMap != nil {
 		c.cfg.OnNetMap(nm)
@@ -1169,6 +1183,9 @@ func (c *ControlClient) handleRevoked() {
 	c.lastNetMap = nil
 	c.mu.Unlock()
 
+	if err := c.cfg.Verifier.invalidateCache(); err != nil {
+		c.cacheError("invalidate", err)
+	}
 	c.emitFailClosedStatus(prevNetMap, ErrControlRevoked)
 	if c.cfg.Telemetry != nil {
 		if _, curCert := c.cfg.Edge.Credentials(); curCert != nil {

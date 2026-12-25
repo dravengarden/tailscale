@@ -19,8 +19,8 @@ import (
 )
 
 const (
-	MaxClockSkewMs      uint64 = 5 * 60 * 1000
-	MaxDegradedGraceMs  uint64 = 6 * 60 * 60 * 1000
+	MaxClockSkewMs     uint64 = 5 * 60 * 1000
+	MaxDegradedGraceMs uint64 = 6 * 60 * 60 * 1000
 )
 
 var (
@@ -49,6 +49,7 @@ type PeerKeyRecord struct {
 // MonotonicStore is persisted independently of the LKG cache (mode 0600) so
 // deleting the LKG file cannot permit rollback to an older policy revision.
 type MonotonicStore struct {
+	CacheSHA256          string                   `json:"cache_sha256,omitempty"`
 	TrustEpoch           uint64                   `json:"trust_epoch"`
 	PolicyRevision       uint64                   `json:"policy_revision"`
 	LastVerifiedServerMs uint64                   `json:"last_verified_server_ts_ms"`
@@ -147,6 +148,8 @@ type ClientVerifier struct {
 	storePath       string
 	monotonic       MonotonicStore
 	active          *SecurityProjection
+	activeEnvelope  *SignedEnvelope
+	delegation      *SignedEnvelope
 	acceptedAt      time.Time
 	acceptedLeaseMs uint64
 }
@@ -190,6 +193,12 @@ func (cv *ClientVerifier) VerifyAndCommitProjection(
 	cv.mu.Lock()
 	defer cv.mu.Unlock()
 
+	return cv.verifyProjectionLocked(env, recoveryDelegation, wallNowMs, monoNow, false)
+}
+
+// restoring is only set after matching the complete file to the durable
+// commitment. A live recovery message must still advance the revision.
+func (cv *ClientVerifier) verifyProjectionLocked(env, recoveryDelegation *SignedEnvelope, wallNowMs uint64, monoNow time.Time, restoring bool) (*SecurityProjection, error) {
 	var p SecurityProjection
 	if err := decodeStrictJSON(env.Payload, &p); err != nil {
 		return nil, err
@@ -207,7 +216,7 @@ func (cv *ClientVerifier) VerifyAndCommitProjection(
 				epochAllowed := del.TrustEpoch > cv.monotonic.TrustEpoch ||
 					(del.TrustEpoch == cv.monotonic.TrustEpoch &&
 						cv.monotonic.ActiveRecoveryKeyID == del.RecoverySignerKeyID &&
-						p.PolicyRevision > cv.monotonic.PolicyRevision)
+						(p.PolicyRevision > cv.monotonic.PolicyRevision || (restoring && p.PolicyRevision == cv.monotonic.PolicyRevision)))
 				if del.Version == 1 &&
 					del.TrustEpoch == p.TrustEpoch &&
 					del.RecoverySignerKeyID == env.SignerKeyID &&
@@ -241,36 +250,51 @@ func (cv *ClientVerifier) VerifyAndCommitProjection(
 		(p.TrustEpoch == cv.active.TrustEpoch && p.PolicyRevision > cv.active.PolicyRevision) ||
 		(p.IssuedAtMs > cv.active.IssuedAtMs && p.NotAfterMs > cv.active.NotAfterMs)
 
-	cv.monotonic.TrustEpoch = p.TrustEpoch
-	cv.monotonic.PolicyRevision = p.PolicyRevision
-	if p.IssuedAtMs > cv.monotonic.LastVerifiedServerMs {
-		cv.monotonic.LastVerifiedServerMs = p.IssuedAtMs
-	}
+	next := cv.monotonic
+	next.TrustEpoch = p.TrustEpoch
+	next.PolicyRevision = p.PolicyRevision
+	next.LastVerifiedServerMs = max(next.LastVerifiedServerMs, p.IssuedAtMs)
+	next.ActiveRecoveryKeyID = ""
 	if verifiedByRecovery {
-		cv.monotonic.ActiveRecoveryKeyID = env.SignerKeyID
+		next.ActiveRecoveryKeyID = env.SignerKeyID
 	} else {
-		cv.monotonic.ActiveRecoveryKeyID = ""
+		recoveryDelegation = nil
 	}
-
-	if cv.storePath != "" {
-		if err := persistFileAtomic0600(cv.storePath, cv.monotonic); err != nil {
+	// Authority adoption can retire a recovery key without renewing the
+	// signed lease. Preserve the old monotonic anchor on such transitions.
+	if !isNewerFreshness && next.ActiveRecoveryKeyID == cv.monotonic.ActiveRecoveryKeyID &&
+		next.LastVerifiedServerMs == cv.monotonic.LastVerifiedServerMs {
+		cp := *cv.active
+		return &cp, nil
+	}
+	if !restoring && cv.storePath != "" {
+		next.CacheSHA256 = ""
+		if err := persistFileAtomic0600(cv.storePath, next); err != nil {
 			return nil, err
 		}
 	}
-
+	cv.monotonic = next
 	if isNewerFreshness {
-		baseMs := wallNowMs
-		if p.IssuedAtMs > baseMs {
-			baseMs = p.IssuedAtMs
-		}
+		cv.activeEnvelope, cv.delegation = env, recoveryDelegation
+		baseMs := max(wallNowMs, p.IssuedAtMs)
+		cv.acceptedAt = monoNow
 		if p.NotAfterMs > baseMs {
 			cv.acceptedLeaseMs = p.NotAfterMs - baseMs
 		} else {
+			// Charge elapsed skew even if the wall clock freezes after restart.
 			cv.acceptedLeaseMs = 0
+			cv.acceptedAt = monoNow.Add(-time.Duration(baseMs-p.NotAfterMs) * time.Millisecond)
 		}
-		cv.acceptedAt = monoNow
-		cp := p
-		cv.active = &cp
+		cv.active = &p
+	} else if cv.delegation != nil && verifiedByAuthority {
+		cv.delegation = nil
+		if bytes.Equal(cv.activeEnvelope.Payload, env.Payload) {
+			cv.activeEnvelope = env
+		} else {
+			// Never persist the retired recovery signature or an envelope
+			// whose payload differs from the still-active projection.
+			cv.activeEnvelope = nil
+		}
 	}
 	cp := *cv.active
 	return &cp, nil
@@ -352,6 +376,10 @@ func persistFileAtomic0600(path string, v any) error {
 	if err != nil {
 		return err
 	}
+	return persistBytesAtomic0600(path, data)
+}
+
+func persistBytesAtomic0600(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
