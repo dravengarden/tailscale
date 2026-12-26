@@ -338,7 +338,13 @@ func TestResumeDirectResponse(t *testing.T) {
 	ep := &endpoint{c: c, nodeID: 1, publicKey: peer}
 	ep.updateDiscoKey(key.NewDisco().Public())
 	c.peerMap.upsertEndpoint(ep, key.DiscoPublic{})
-	c.resumeResponses = map[uint32]key.NodePublic{7: peer}
+	c.TrackResumePeers([]key.NodePublic{peer})
+	var packet [device.MessageInitiationSize]byte
+	binary.LittleEndian.PutUint32(packet[:], device.MessageInitiationType)
+	for _, index := range []uint32{8, 7} {
+		binary.LittleEndian.PutUint32(packet[4:], index)
+		c.sendResume(ep, packet[:])
+	}
 	var cache epAddrEndpointCache
 	var buf [device.MessageResponseSize]byte
 	binary.LittleEndian.PutUint32(buf[:], device.MessageResponseType)
@@ -355,6 +361,12 @@ func TestResumeDirectResponse(t *testing.T) {
 	}
 	if receive(8) || !receive(7) || cache.de != nil {
 		t.Fatal("invalid response lookup or unauthenticated cache entry")
+	}
+	var cookie [device.MessageCookieReplySize]byte
+	binary.LittleEndian.PutUint32(cookie[:], device.MessageCookieReplyType)
+	binary.LittleEndian.PutUint32(cookie[4:], 7)
+	if _, _, _, ok := c.receiveIP(cookie[:], netip.MustParseAddrPort("192.0.2.1:12345"), &cache); !ok || cache.de != nil {
+		t.Fatal("direct cookie reply missing or cached")
 	}
 	allowed = false
 	if receive(7) {

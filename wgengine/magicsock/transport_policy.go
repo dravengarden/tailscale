@@ -1,12 +1,14 @@
 package magicsock
 
 import (
+	"encoding/binary"
 	"net/netip"
 	"slices"
 
 	"github.com/sagernet/tailscale/syncs"
 	"github.com/sagernet/tailscale/tailcfg"
 	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/wireguard-go/device"
 )
 
 // PeerTransportPolicy is an optional embedding boundary. NativeUDP includes
@@ -204,31 +206,95 @@ func (c *Conn) ensurePeerPolicyDERPs() {
 	}
 }
 
-// ReadyPeerRelay returns the authenticated rendezvous for a startup
-// handshake. A scoped pair can use a region other than either node's home.
-func (c *Conn) ReadyPeerRelay(peer key.NodePublic, home int) int {
-	region, ok := c.selectPeerDERP(peer, home)
-	if !ok || region <= 0 || !c.health.DERPRegionConnected(region) {
-		return 0
+// ReadyPeerRelay follows live home changes, including incremental updates.
+// Request at most one dial per region during the caller's startup pass.
+func (c *Conn) ReadyPeerRelay(peer key.NodePublic, dialing map[int]bool) bool {
+	c.mu.Lock()
+	ep, ok := c.peerMap.endpointForNodeKey(peer)
+	c.mu.Unlock()
+	if !ok {
+		return false
 	}
-	return region
+	ep.mu.Lock()
+	home := int(ep.derpAddr.Port())
+	ep.mu.Unlock()
+	region, ok := c.selectPeerDERP(peer, home)
+	if !ok || region <= 0 {
+		return false
+	}
+	if c.health.DERPRegionConnected(region) {
+		return true
+	}
+	if !dialing[region] {
+		// The key or DERP map may still be arriving. Only count a dial
+		// once a writer exists. Creating the writer starts the actual
+		// network connection asynchronously.
+		dialing[region] = c.derpWriteChanForRegion(region, key.NodePublic{}) != nil
+	}
+	return false
 }
 
-// SendResumeInitiation uses the normal policy checks and relay writer
-// without starting discovery or sending redundant UDP copies.
-func (c *Conn) SendResumeInitiation(peer key.NodePublic, region int, sender uint32, packet []byte) {
+// TrackResumePeers limits startup hints to the restored peer snapshot.
+func (c *Conn) TrackResumePeers(peers []key.NodePublic) {
 	c.mu.Lock()
-	if c.resumeResponses == nil {
-		c.resumeResponses = make(map[uint32]key.NodePublic)
+	defer c.mu.Unlock()
+	c.resumePeers = make(map[key.NodePublic]uint32, len(peers))
+	c.resumeResponses = make(map[uint32]key.NodePublic, len(peers))
+	for _, peer := range peers {
+		c.resumePeers[peer] = 0
 	}
-	c.resumeResponses[sender] = peer
+}
+
+// sendResume observes the real WireGuard sender index, including retries.
+// Avoid waking discovery and heartbeat machinery for idle peers. After
+// normal traffic or direct discovery, use the regular endpoint path.
+func (c *Conn) sendResume(ep *endpoint, packet []byte) (bool, error) {
+	peer := ep.publicKey
+	c.mu.Lock()
+	last, pending := c.resumePeers[peer]
+	if pending {
+		if c.resumeResponses[last] == peer {
+			delete(c.resumeResponses, last)
+		}
+		index := binary.LittleEndian.Uint32(packet[4:])
+		c.resumePeers[peer] = index
+		c.resumeResponses[index] = peer
+	}
 	c.mu.Unlock()
-	c.sendAddr(peerDERPAddress(region), peer, packet, false, false)
+	if !pending {
+		return false, nil
+	}
+	ep.mu.Lock()
+	idle := ep.lastSendAny.IsZero() && !ep.bestAddr.ap.IsValid() && !ep.expired
+	home := int(ep.derpAddr.Port())
+	ep.mu.Unlock()
+	if idle {
+		if region, ok := c.selectPeerDERP(peer, home); ok && region > 0 {
+			_, err := c.sendAddr(peerDERPAddress(region), peer, packet, false, false)
+			return true, err
+		}
+	}
+	return false, nil
+}
+
+func (c *Conn) resumeReceiverLocked(b []byte) (key.NodePublic, bool) {
+	var index uint32
+	switch {
+	case len(b) == device.MessageResponseSize && binary.LittleEndian.Uint32(b) == device.MessageResponseType:
+		index = binary.LittleEndian.Uint32(b[8:])
+	case len(b) == device.MessageCookieReplySize && binary.LittleEndian.Uint32(b) == device.MessageCookieReplyType:
+		index = binary.LittleEndian.Uint32(b[4:])
+	default:
+		return key.NodePublic{}, false
+	}
+	peer, ok := c.resumeResponses[index]
+	return peer, ok
 }
 
 // ForgetResumeResponses drops all startup lookup hints.
 func (c *Conn) ForgetResumeResponses() {
 	c.mu.Lock()
+	c.resumePeers = nil
 	c.resumeResponses = nil
 	c.mu.Unlock()
 }

@@ -2,6 +2,7 @@ package magicsock
 
 import (
 	"testing"
+	"time"
 
 	"github.com/sagernet/tailscale/derp/derphttp"
 	"github.com/sagernet/tailscale/health"
@@ -54,11 +55,33 @@ func TestReadyPeerRelayRequiresAuthenticatedPairRegion(t *testing.T) {
 	c.transportPeers.Store(peer, (&tailcfg.Node{StableID: "peer", Key: peer}).View())
 	c.health = health.NewTracker(eventbus.New())
 	c.health.SetDERPRegionConnectedState(23, true)
-	if got := c.ReadyPeerRelay(peer, 23); got != 0 {
-		t.Fatalf("used wrong region %d", got)
+	ep := &endpoint{c: c, nodeID: 1, publicKey: peer, derpAddr: peerDERPAddress(23)}
+	ep.updateDiscoKey(key.NewDisco().Public())
+	c.peerMap.upsertEndpoint(ep, key.DiscoPublic{})
+	dialing := make(map[int]bool)
+	if c.ReadyPeerRelay(peer, dialing) || dialing[17] {
+		t.Fatal("attempt before the map arrives must not consume the dial")
+	}
+	c.privateKey = key.NewNode()
+	c.derpMap = &tailcfg.DERPMap{Regions: map[int]*tailcfg.DERPRegion{17: {RegionID: 17}, 31: {RegionID: 31}}}
+	c.activeDerp = make(map[int]activeDerp)
+	for _, region := range []int{17, 31} {
+		c.activeDerp[region] = activeDerp{lastWrite: new(time.Time), writeCh: make(chan derpWriteRequest, 1)}
+	}
+	if c.ReadyPeerRelay(peer, dialing) || !dialing[17] || dialing[23] {
+		t.Fatal("expected a dial of the permitted region only")
 	}
 	c.health.SetDERPRegionConnectedState(17, true)
-	if got := c.ReadyPeerRelay(peer, 23); got != 17 {
-		t.Fatalf("missing pair relay: %d", got)
+	if !c.ReadyPeerRelay(peer, dialing) {
+		t.Fatal("missing pair relay")
+	}
+	HookPeerTransportPolicy.Store(nil)
+	ep.derpAddr = peerDERPAddress(31)
+	if c.ReadyPeerRelay(peer, dialing) || !dialing[31] {
+		t.Fatal("unscoped home must be dialed")
+	}
+	ep.derpAddr = peerDERPAddress(23)
+	if !c.ReadyPeerRelay(peer, dialing) {
+		t.Fatal("missed an incremental home change")
 	}
 }

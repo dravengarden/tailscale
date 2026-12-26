@@ -351,6 +351,7 @@ type Conn struct {
 	// peerMap tracks the networkmap Node entity for each peer
 	// by node key, node ID, and discovery key.
 	peerMap         peerMap
+	resumePeers     map[key.NodePublic]uint32 // guarded by mu, startup only
 	resumeResponses map[uint32]key.NodePublic // guarded by mu, startup only
 
 	// relayManager manages allocation and handshaking of
@@ -1592,6 +1593,12 @@ func (c *Conn) Send(buffs [][]byte, ep conn.Endpoint, offset int) (err error) {
 	}
 	switch ep := ep.(type) {
 	case *endpoint:
+		if len(buffs) == 1 && len(buffs[0])-offset == device.MessageInitiationSize &&
+			binary.LittleEndian.Uint32(buffs[0][offset:]) == device.MessageInitiationType {
+			if handled, err := c.sendResume(ep, buffs[0][offset:]); handled {
+				return err
+			}
+		}
 		return ep.send(buffs, offset)
 	case *lazyEndpoint:
 		if HookPeerTransportPolicy.Load() != nil {
@@ -2004,10 +2011,8 @@ func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCach
 		// A peer may answer a relayed startup handshake on a still
 		// trusted direct path before discovery has rebuilt our cache.
 		// Never cache this source based on an unauthenticated index.
-		if !ok && !src.vni.IsSet() && len(b) == device.MessageResponseSize &&
-			binary.LittleEndian.Uint32(b) == device.MessageResponseType {
-			// WG response header: type, sender index, receiver index.
-			if peer, pending := c.resumeResponses[binary.LittleEndian.Uint32(b[8:])]; pending {
+		if !ok && !src.vni.IsSet() && len(c.resumeResponses) != 0 {
+			if peer, pending := c.resumeReceiverLocked(b); pending {
 				candidate, known := c.peerMap.endpointForNodeKey(peer)
 				c.mu.Unlock()
 				if known && c.permitsNativePeer(peer, false) && c.permitsPeerAddress(peer, src.ap) {

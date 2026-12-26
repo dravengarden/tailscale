@@ -4,7 +4,6 @@ package wgengine
 
 import (
 	"context"
-	"encoding/binary"
 	"time"
 
 	"github.com/sagernet/tailscale/types/key"
@@ -17,16 +16,16 @@ import (
 // and must join this call before closing the engine.
 func (e *userspaceEngine) ResumeSessions(ctx context.Context, self key.NodePublic, current func() *netmap.NetworkMap) {
 	e.resumeOnce.Do(func() {
-		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
+		window, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer e.magicConn.ForgetResumeResponses()
 		tick := time.NewTicker(15 * time.Millisecond)
-		defer tick.Stop()
-		var pending []resumePeer
+		dialing := make(map[int]bool)
+		var pending []key.NodePublic
+	loop:
 		for {
 			select {
-			case <-ctx.Done():
-				return
+			case <-window.Done():
+				break loop
 			case <-tick.C:
 			}
 			if pending == nil {
@@ -41,30 +40,32 @@ func (e *userspaceEngine) ResumeSessions(ctx context.Context, self key.NodePubli
 						continue
 					}
 					seen[k] = true
-					pending = append(pending, resumePeer{k, p.HomeDERP()})
+					pending = append(pending, k)
 				}
+				e.magicConn.TrackResumePeers(pending)
 			}
-			pending = resumeNext(pending, func(p resumePeer) bool { return e.resumePeer(self, p) })
+			pending = resumeNext(pending, func(k key.NodePublic) bool {
+				return e.magicConn.ReadyPeerRelay(k, dialing) && e.resumePeer(self, k)
+			})
 			if len(pending) == 0 {
-				// Keep the direct response lookup alive for the final peer.
-				select {
-				case <-ctx.Done():
-				case <-time.After(device.RekeyTimeout):
-				}
-				return
+				break
 			}
+		}
+		tick.Stop()
+		cancel()
+		// Keep only the latest receiver hint per peer through the normal
+		// retry window. No more polling or sends from the startup pass.
+		const retry = device.RekeyTimeout + device.RekeyTimeoutJitterMaxMs*time.Millisecond
+		select {
+		case <-ctx.Done():
+		case <-time.After((device.MaxTimerHandshakes + 2) * retry):
 		}
 	})
 }
 
-type resumePeer struct {
-	key  key.NodePublic
-	home int
-}
-
 // A delayed relay must not block peers using another region. Consume at
 // most one ready peer per tick, even when many relays connect together.
-func resumeNext(queue []resumePeer, try func(resumePeer) bool) []resumePeer {
+func resumeNext(queue []key.NodePublic, try func(key.NodePublic) bool) []key.NodePublic {
 	for i, p := range queue {
 		if try(p) {
 			return append(queue[:i], queue[i+1:]...)
@@ -73,18 +74,14 @@ func resumeNext(queue []resumePeer, try func(resumePeer) bool) []resumePeer {
 	return queue
 }
 
-func (e *userspaceEngine) resumePeer(self key.NodePublic, p resumePeer) bool {
-	region := e.magicConn.ReadyPeerRelay(p.key, p.home)
-	if region == 0 {
-		return false
-	}
+func (e *userspaceEngine) resumePeer(self, peerKey key.NodePublic) bool {
 	e.wgLock.Lock()
 	priv := e.lastCfg.PrivateKey
 	e.wgLock.Unlock()
 	if priv.IsZero() || priv.Public() != self {
 		return false
 	}
-	pk := p.key.Raw32()
+	pk := peerKey.Raw32()
 	// Normal traffic has priority, including any in-flight handshake.
 	if _, ok := e.wgdev.LookupActivePeer(pk); ok {
 		return true
@@ -93,20 +90,8 @@ func (e *userspaceEngine) resumePeer(self key.NodePublic, p resumePeer) bool {
 	if peer == nil {
 		return true
 	}
-	// SendHandshakeInitiation arms the standard retry timer. Use the device's
-	// own handshake state and cookie implementation, but submit just one
-	// initiation. The normal receive path handles the response and confirmation.
-	msg, err := e.wgdev.CreateMessageInitiation(peer)
-	if err != nil {
-		return true
-	}
-	var buf [device.MessageInitiationSize]byte
-	if n, err := binary.Encode(buf[:], binary.LittleEndian, msg); err != nil || n != len(buf) {
-		return true
-	}
-	var cookie device.CookieGenerator
-	cookie.Init(pk)
-	cookie.AddMacs(buf[:])
-	e.magicConn.SendResumeInitiation(p.key, region, msg.Sender, buf[:])
+	// Traffic may win the race after LookupActivePeer. Both senders
+	// must share WireGuard's handshake limiter, cookie state and timer.
+	peer.SendHandshakeInitiation(false)
 	return true
 }
