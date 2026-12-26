@@ -183,3 +183,81 @@ func testTwoRelays(t *testing.T, live bool) {
 		})
 	}
 }
+
+func TestControlWSHomeKeyCycle(t *testing.T) {
+	useControlHealth(t)
+	synctest.Test(t, func(t *testing.T) {
+		bus := eventbus.New()
+		defer bus.Close()
+		client := bus.Client("home-key-cycle")
+		defer client.Close()
+		c := newConn(t.Logf)
+		c.health = health.NewTracker(bus)
+		c.homeDERPChangedPub = eventbus.Publish[HomeDERPChanged](client)
+		eventbus.SubscribeFunc(client, func(health.ControlWSConnected) { c.resumeWSHomeRetry() })
+		c.SetDERPMapWithoutReSTUN(&tailcfg.DERPMap{Regions: map[int]*tailcfg.DERPRegion{17: {RegionID: 17}, 901: {RegionID: 901}}})
+		// Keep DERP sockets closed and collect ReSTUN requests behind an
+		// active update. Supply the corresponding reports synchronously.
+		c.checkNetworkUpDuringTests = true
+		c.networkUp.Store(false)
+		c.endpointsUpdateActive = true
+		node := key.NewNode()
+		setKey := func(k key.NodePrivate) {
+			t.Helper()
+			if err := c.SetPrivateKey(k); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		expectProbe := func(want string) {
+			t.Helper()
+			synctest.Wait()
+			if got := c.wantEndpointsUpdate; got != want {
+				t.Fatalf("queued probe %q, want %q", got, want)
+			}
+			c.wantEndpointsUpdate = ""
+		}
+		report := func(preferred, want int) {
+			t.Helper()
+			if got := c.maybeSetNearestDERP(&netcheck.Report{PreferredDERP: preferred}, false); got != want {
+				t.Fatalf("preferred %d, home %d, want %d", preferred, got, want)
+			}
+		}
+		c.health.SetControlWSConnected(1, true)
+		setKey(node)
+		expectProbe("set-private-key")
+		report(17, 17)
+		report(901, 901)
+		report(17, 901)
+		if c.wsHomeRetry == nil {
+			t.Fatal("missing hold timer")
+		}
+		setKey(key.NodePrivate{})
+		time.Sleep(10 * time.Second)
+		setKey(node)
+		expectProbe("set-private-key")
+		report(17, 901)
+		time.Sleep(20 * time.Second)
+		expectProbe("controlws-home-recheck")
+		report(17, 17)
+
+		// If the hold expires while stopped, reconnect may add one probe
+		// to the normal key initialization. A live report consumes it.
+		report(901, 17)
+		setKey(key.NodePrivate{})
+		time.Sleep(30 * time.Second)
+		expectProbe("")
+		c.health.SetControlWSConnected(1, false)
+		time.Sleep(3 * time.Hour)
+		expectProbe("")
+		setKey(node)
+		expectProbe("set-private-key")
+		c.health.SetControlWSConnected(1, true)
+		expectProbe("controlws-home-recheck")
+		report(17, 17)
+		c.health.SetControlWSConnected(1, false)
+		c.health.SetControlWSConnected(1, true)
+		time.Sleep(time.Minute)
+		expectProbe("")
+	})
+}

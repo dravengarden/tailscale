@@ -2957,7 +2957,6 @@ func (c *Conn) SetPrivateKey(privateKey key.NodePrivate) error {
 		c.logf("magicsock: SetPrivateKey called (init)")
 		go c.ReSTUN("set-private-key")
 	} else if newKey.IsZero() {
-		c.wsHomePending = false
 		c.logf("magicsock: SetPrivateKey called (zeroed)")
 		c.closeAllDerpLocked("zero-private-key")
 		c.stopPeriodicReSTUNTimerLocked()

@@ -222,9 +222,11 @@ func (c *Conn) maybeSetNearestDERP(report *netcheck.Report, force bool) (preferr
 		c.mu.Lock()
 		const hold = 30 * time.Second
 		if remaining := hold - time.Since(c.lastWSHomeChange); remaining > 0 {
-			if c.wsHomeRetry == nil && !c.closed && !c.privateKey.IsZero() {
+			if !c.closed && !c.privateKey.IsZero() {
 				c.wsHomePending = true
-				c.wsHomeRetry = time.AfterFunc(remaining, c.retryWSHome)
+				if c.wsHomeRetry == nil {
+					c.wsHomeRetry = time.AfterFunc(remaining, c.retryWSHome)
+				}
 			}
 			c.mu.Unlock()
 			return myDerp
