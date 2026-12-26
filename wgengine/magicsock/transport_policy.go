@@ -240,23 +240,34 @@ func (c *Conn) ReadyResumePath(peer key.NodePublic, dialing map[int]bool) bool {
 	return false
 }
 
-// ProbeResumePath tries advertised native addresses once, without waiting
-// for a relay or sending a redundant CallMeMaybe over an unavailable path.
-func (c *Conn) ProbeResumePath(peer key.NodePublic) {
-	if !c.permitsNativePeer(peer, false) {
-		return
-	}
+// NetworkUp reports whether magicsock can currently attempt network sends.
+func (c *Conn) NetworkUp() bool { return !c.networkDown() }
+
+// ProbeResumePath tries advertised native addresses without a relay.
+// It returns false if discovery must wait for the network or endpoint.
+// A peer that needs no discovery is already done.
+func (c *Conn) ProbeResumePath(peer key.NodePublic) bool {
 	c.mu.Lock()
 	ep, ok := c.peerMap.endpointForNodeKey(peer)
 	c.mu.Unlock()
 	if !ok {
-		return
+		return false
 	}
+	// A link can return before Rebind replaces a failed startup socket.
+	// Check the socket outside ep.mu so we never nest the two locks.
+	unbound := c.udp4Unbound()
 	ep.mu.Lock()
 	defer ep.mu.Unlock()
-	if !ep.expired && !ep.isWireguardOnly && ep.lastFullPing.IsZero() {
+	if c.networkDown() {
+		return false
+	}
+	if !ep.expired && !ep.isWireguardOnly && ep.lastFullPing.IsZero() && c.permitsNativePeer(peer, false) {
+		if unbound {
+			return false
+		}
 		ep.sendDiscoPingsLocked(mono.Now(), false)
 	}
+	return true
 }
 
 // TrackResumePeers limits startup hints to the restored peer snapshot.

@@ -116,3 +116,33 @@ func TestResumePathRequiresTrustedPermittedLAN(t *testing.T) {
 		t.Fatal("stale LAN path")
 	}
 }
+
+func TestResumeProbeWaitsForEndpointAndNetwork(t *testing.T) {
+	c := newConn(t.Logf)
+	c.checkNetworkUpDuringTests = true
+	c.SetNetworkUp(true)
+	peer := key.NewNode().Public()
+	if c.ProbeResumePath(peer) {
+		t.Fatal("missing endpoint consumed probe")
+	}
+	ep := &endpoint{c: c, nodeID: 1, publicKey: peer}
+	ep.updateDiscoKey(key.NewDisco().Public())
+	c.peerMap.upsertEndpoint(ep, key.DiscoPublic{})
+	c.SetNetworkUp(false)
+	if c.ProbeResumePath(peer) || !ep.lastFullPing.IsZero() {
+		t.Fatal("offline endpoint consumed probe")
+	}
+	c.pconn4.pconn = newBlockForeverConn()
+	c.SetNetworkUp(true)
+	if c.ProbeResumePath(peer) || !ep.lastFullPing.IsZero() {
+		t.Fatal("failed UDP bind consumed probe")
+	}
+	c.pconn4.pconn = nil
+	if !c.ProbeResumePath(peer) || ep.lastFullPing.IsZero() {
+		t.Fatal("probe did not run after network recovery")
+	}
+	first := ep.lastFullPing
+	if !c.ProbeResumePath(peer) || ep.lastFullPing != first {
+		t.Fatal("existing discovery should count without another ping")
+	}
+}

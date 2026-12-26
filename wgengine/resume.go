@@ -29,6 +29,9 @@ func (e *userspaceEngine) ResumeSessions(ctx context.Context, self key.NodePubli
 				break loop
 			case <-tick.C:
 			}
+			if !e.magicConn.NetworkUp() {
+				continue
+			}
 			if pending == nil {
 				nm := current()
 				if nm == nil || nm.NodeKey != self || len(nm.Peers) == 0 {
@@ -45,20 +48,9 @@ func (e *userspaceEngine) ResumeSessions(ctx context.Context, self key.NodePubli
 				}
 				e.magicConn.TrackResumePeers(pending)
 			}
-			// Pace discovery as well as initiations. A verified direct path
-			// can recover a session even when every relay is unavailable.
-			probe := true
 			pending = resumeNext(pending, func(k key.NodePublic) bool {
-				if e.magicConn.ReadyResumePath(k, dialing) {
-					return e.resumePeer(self, k)
-				}
-				if probe && !probed[k] {
-					probe = false
-					probed[k] = true
-					e.magicConn.ProbeResumePath(k)
-				}
-				return false
-			})
+				return e.magicConn.ReadyResumePath(k, dialing) && e.resumePeer(self, k)
+			}, probed, e.magicConn.ProbeResumePath)
 			if len(pending) == 0 {
 				break
 			}
@@ -77,10 +69,17 @@ func (e *userspaceEngine) ResumeSessions(ctx context.Context, self key.NodePubli
 
 // A delayed relay must not block peers using another region. Consume at
 // most one ready peer per tick, even when many relays connect together.
-func resumeNext(queue []key.NodePublic, try func(key.NodePublic) bool) []key.NodePublic {
+// Pace discovery separately. A missing endpoint must not spend the tick's
+// probe or prevent later peers from discovering a direct path.
+func resumeNext(queue []key.NodePublic, try func(key.NodePublic) bool, probed map[key.NodePublic]bool, probe func(key.NodePublic) bool) []key.NodePublic {
+	didProbe := false
 	for i, p := range queue {
 		if try(p) {
 			return append(queue[:i], queue[i+1:]...)
+		}
+		if !didProbe && !probed[p] && probe(p) {
+			probed[p] = true
+			didProbe = true
 		}
 	}
 	return queue

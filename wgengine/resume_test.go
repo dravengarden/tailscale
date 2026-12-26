@@ -33,7 +33,7 @@ func TestResumeNextDelayedRelay(t *testing.T) {
 			seen[p] = true
 			sent++
 			return true
-		})
+		}, make(map[key.NodePublic]bool), func(key.NodePublic) bool { return false })
 		if sent > 1 || (tick == 24 && len(seen) != 25) {
 			t.Fatalf("tick %d: sent %d, total %d", tick, sent, len(seen))
 		}
@@ -102,6 +102,26 @@ func TestResumeSharesHandshakeLimiter(t *testing.T) {
 		}
 		if got := b.sends.Load(); got != 1 {
 			t.Fatalf("trafficFirst=%v: got %d initiations, want 1", trafficFirst, got)
+		}
+	}
+}
+
+func TestResumeProbeSkipsMissingEndpoint(t *testing.T) {
+	a, b, c := key.NewNode().Public(), key.NewNode().Public(), key.NewNode().Public()
+	queue := []key.NodePublic{a, b, c}
+	probed := make(map[key.NodePublic]bool)
+	ready := func(key.NodePublic) bool { return false }
+	for tick, want := range []key.NodePublic{b, c, a} {
+		var sent []key.NodePublic
+		queue = resumeNext(queue, ready, probed, func(k key.NodePublic) bool {
+			if k == a && tick < 2 {
+				return false
+			}
+			sent = append(sent, k)
+			return true
+		})
+		if len(sent) != 1 || sent[0] != want || len(probed) != tick+1 {
+			t.Fatalf("tick %d: got %v, want only %v", tick, sent, want)
 		}
 	}
 }
