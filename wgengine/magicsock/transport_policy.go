@@ -7,6 +7,7 @@ import (
 
 	"github.com/sagernet/tailscale/syncs"
 	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tstime/mono"
 	"github.com/sagernet/tailscale/types/key"
 	"github.com/sagernet/wireguard-go/device"
 )
@@ -206,9 +207,9 @@ func (c *Conn) ensurePeerPolicyDERPs() {
 	}
 }
 
-// ReadyPeerRelay follows live home changes, including incremental updates.
+// ReadyResumePath follows live home changes, including incremental updates.
 // Request at most one dial per region during the caller's startup pass.
-func (c *Conn) ReadyPeerRelay(peer key.NodePublic, dialing map[int]bool) bool {
+func (c *Conn) ReadyResumePath(peer key.NodePublic, dialing map[int]bool) bool {
 	c.mu.Lock()
 	ep, ok := c.peerMap.endpointForNodeKey(peer)
 	c.mu.Unlock()
@@ -217,7 +218,12 @@ func (c *Conn) ReadyPeerRelay(peer key.NodePublic, dialing map[int]bool) bool {
 	}
 	ep.mu.Lock()
 	home := int(ep.derpAddr.Port())
+	direct := ep.bestAddr.epAddr
+	trusted := direct.isDirect() && mono.Now().Before(ep.trustBestAddrUntil)
 	ep.mu.Unlock()
+	if trusted && c.permitsNativePeer(peer, false) && c.permitsPeerAddress(peer, direct.ap) {
+		return true
+	}
 	region, ok := c.selectPeerDERP(peer, home)
 	if !ok || region <= 0 {
 		return false
@@ -234,6 +240,25 @@ func (c *Conn) ReadyPeerRelay(peer key.NodePublic, dialing map[int]bool) bool {
 	return false
 }
 
+// ProbeResumePath tries advertised native addresses once, without waiting
+// for a relay or sending a redundant CallMeMaybe over an unavailable path.
+func (c *Conn) ProbeResumePath(peer key.NodePublic) {
+	if !c.permitsNativePeer(peer, false) {
+		return
+	}
+	c.mu.Lock()
+	ep, ok := c.peerMap.endpointForNodeKey(peer)
+	c.mu.Unlock()
+	if !ok {
+		return
+	}
+	ep.mu.Lock()
+	defer ep.mu.Unlock()
+	if !ep.expired && !ep.isWireguardOnly && ep.lastFullPing.IsZero() {
+		ep.sendDiscoPingsLocked(mono.Now(), false)
+	}
+}
+
 // TrackResumePeers limits startup hints to the restored peer snapshot.
 func (c *Conn) TrackResumePeers(peers []key.NodePublic) {
 	c.mu.Lock()
@@ -245,36 +270,18 @@ func (c *Conn) TrackResumePeers(peers []key.NodePublic) {
 	}
 }
 
-// sendResume observes the real WireGuard sender index, including retries.
-// Avoid waking discovery and heartbeat machinery for idle peers. After
-// normal traffic or direct discovery, use the regular endpoint path.
-func (c *Conn) sendResume(ep *endpoint, packet []byte) (bool, error) {
-	peer := ep.publicKey
+// noteResumeIndex tracks the latest real WireGuard sender index per
+// startup peer. Retries replace stale hints without changing routing.
+func (c *Conn) noteResumeIndex(peer key.NodePublic, index uint32) {
 	c.mu.Lock()
-	last, pending := c.resumePeers[peer]
-	if pending {
+	defer c.mu.Unlock()
+	if last, pending := c.resumePeers[peer]; pending {
 		if c.resumeResponses[last] == peer {
 			delete(c.resumeResponses, last)
 		}
-		index := binary.LittleEndian.Uint32(packet[4:])
 		c.resumePeers[peer] = index
 		c.resumeResponses[index] = peer
 	}
-	c.mu.Unlock()
-	if !pending {
-		return false, nil
-	}
-	ep.mu.Lock()
-	idle := ep.lastSendAny.IsZero() && !ep.bestAddr.ap.IsValid() && !ep.expired
-	home := int(ep.derpAddr.Port())
-	ep.mu.Unlock()
-	if idle {
-		if region, ok := c.selectPeerDERP(peer, home); ok && region > 0 {
-			_, err := c.sendAddr(peerDERPAddress(region), peer, packet, false, false)
-			return true, err
-		}
-	}
-	return false, nil
 }
 
 func (c *Conn) resumeReceiverLocked(b []byte) (key.NodePublic, bool) {

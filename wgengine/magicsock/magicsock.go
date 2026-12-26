@@ -1595,9 +1595,7 @@ func (c *Conn) Send(buffs [][]byte, ep conn.Endpoint, offset int) (err error) {
 	case *endpoint:
 		if len(buffs) == 1 && len(buffs[0])-offset == device.MessageInitiationSize &&
 			binary.LittleEndian.Uint32(buffs[0][offset:]) == device.MessageInitiationType {
-			if handled, err := c.sendResume(ep, buffs[0][offset:]); handled {
-				return err
-			}
+			c.noteResumeIndex(ep.publicKey, binary.LittleEndian.Uint32(buffs[0][offset+4:]))
 		}
 		return ep.send(buffs, offset)
 	case *lazyEndpoint:

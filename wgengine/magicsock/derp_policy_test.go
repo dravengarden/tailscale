@@ -1,6 +1,7 @@
 package magicsock
 
 import (
+	"net/netip"
 	"testing"
 	"time"
 
@@ -8,6 +9,7 @@ import (
 	"github.com/sagernet/tailscale/health"
 	"github.com/sagernet/tailscale/net/netcheck"
 	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tstime/mono"
 	"github.com/sagernet/tailscale/types/key"
 	"github.com/sagernet/tailscale/util/eventbus"
 )
@@ -46,7 +48,7 @@ func TestDERPPolicyRemovesCachedAndReportedHome(t *testing.T) {
 	}
 }
 
-func TestReadyPeerRelayRequiresAuthenticatedPairRegion(t *testing.T) {
+func TestReadyResumePathRequiresAuthenticatedPairRegion(t *testing.T) {
 	old := HookPeerTransportPolicy.Load()
 	t.Cleanup(func() { HookPeerTransportPolicy.Store(old) })
 	HookPeerTransportPolicy.Store(func(tailcfg.StableNodeID) PeerTransportPolicy { return PeerTransportPolicy{DERPRegions: []int{17}} })
@@ -59,7 +61,7 @@ func TestReadyPeerRelayRequiresAuthenticatedPairRegion(t *testing.T) {
 	ep.updateDiscoKey(key.NewDisco().Public())
 	c.peerMap.upsertEndpoint(ep, key.DiscoPublic{})
 	dialing := make(map[int]bool)
-	if c.ReadyPeerRelay(peer, dialing) || dialing[17] {
+	if c.ReadyResumePath(peer, dialing) || dialing[17] {
 		t.Fatal("attempt before the map arrives must not consume the dial")
 	}
 	c.privateKey = key.NewNode()
@@ -68,20 +70,49 @@ func TestReadyPeerRelayRequiresAuthenticatedPairRegion(t *testing.T) {
 	for _, region := range []int{17, 31} {
 		c.activeDerp[region] = activeDerp{lastWrite: new(time.Time), writeCh: make(chan derpWriteRequest, 1)}
 	}
-	if c.ReadyPeerRelay(peer, dialing) || !dialing[17] || dialing[23] {
+	if c.ReadyResumePath(peer, dialing) || !dialing[17] || dialing[23] {
 		t.Fatal("expected a dial of the permitted region only")
 	}
 	c.health.SetDERPRegionConnectedState(17, true)
-	if !c.ReadyPeerRelay(peer, dialing) {
+	if !c.ReadyResumePath(peer, dialing) {
 		t.Fatal("missing pair relay")
 	}
 	HookPeerTransportPolicy.Store(nil)
 	ep.derpAddr = peerDERPAddress(31)
-	if c.ReadyPeerRelay(peer, dialing) || !dialing[31] {
+	if c.ReadyResumePath(peer, dialing) || !dialing[31] {
 		t.Fatal("unscoped home must be dialed")
 	}
 	ep.derpAddr = peerDERPAddress(23)
-	if !c.ReadyPeerRelay(peer, dialing) {
+	if !c.ReadyResumePath(peer, dialing) {
 		t.Fatal("missed an incremental home change")
+	}
+}
+
+func TestResumePathRequiresTrustedPermittedLAN(t *testing.T) {
+	old := HookPeerTransportPolicy.Load()
+	t.Cleanup(func() { HookPeerTransportPolicy.Store(old) })
+	allowed := false
+	HookPeerTransportPolicy.Store(func(tailcfg.StableNodeID) PeerTransportPolicy {
+		return PeerTransportPolicy{NativeUDP: allowed}
+	})
+	peer := key.NewNode().Public()
+	c := newConn(t.Logf)
+	c.transportPeers.Store(peer, (&tailcfg.Node{StableID: "peer", Key: peer}).View())
+	ep := &endpoint{c: c, nodeID: 1, publicKey: peer}
+	ep.updateDiscoKey(key.NewDisco().Public())
+	c.peerMap.upsertEndpoint(ep, key.DiscoPublic{})
+	ep.bestAddr.ap = netip.MustParseAddrPort("192.0.2.1:12345")
+	ep.trustBestAddrUntil = mono.Now().Add(time.Minute)
+	c.ProbeResumePath(peer)
+	if !ep.lastFullPing.IsZero() || c.ReadyResumePath(peer, nil) {
+		t.Fatal("disallowed native path")
+	}
+	allowed = true
+	if !c.ReadyResumePath(peer, nil) {
+		t.Fatal("confirmed LAN path must work without a relay")
+	}
+	ep.trustBestAddrUntil = mono.Now().Add(-time.Minute)
+	if c.ReadyResumePath(peer, nil) {
+		t.Fatal("stale LAN path")
 	}
 }

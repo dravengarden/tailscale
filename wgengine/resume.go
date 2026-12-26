@@ -20,6 +20,7 @@ func (e *userspaceEngine) ResumeSessions(ctx context.Context, self key.NodePubli
 		defer e.magicConn.ForgetResumeResponses()
 		tick := time.NewTicker(15 * time.Millisecond)
 		dialing := make(map[int]bool)
+		probed := make(map[key.NodePublic]bool)
 		var pending []key.NodePublic
 	loop:
 		for {
@@ -36,7 +37,7 @@ func (e *userspaceEngine) ResumeSessions(ctx context.Context, self key.NodePubli
 				seen := make(map[key.NodePublic]bool)
 				for _, p := range nm.Peers {
 					k := p.Key()
-					if k.IsZero() || k == self || seen[k] || p.Expired() {
+					if k.IsZero() || k == self || seen[k] || p.Expired() || p.IsWireGuardOnly() {
 						continue
 					}
 					seen[k] = true
@@ -44,8 +45,19 @@ func (e *userspaceEngine) ResumeSessions(ctx context.Context, self key.NodePubli
 				}
 				e.magicConn.TrackResumePeers(pending)
 			}
+			// Pace discovery as well as initiations. A verified direct path
+			// can recover a session even when every relay is unavailable.
+			probe := true
 			pending = resumeNext(pending, func(k key.NodePublic) bool {
-				return e.magicConn.ReadyPeerRelay(k, dialing) && e.resumePeer(self, k)
+				if e.magicConn.ReadyResumePath(k, dialing) {
+					return e.resumePeer(self, k)
+				}
+				if probe && !probed[k] {
+					probe = false
+					probed[k] = true
+					e.magicConn.ProbeResumePath(k)
+				}
+				return false
 			})
 			if len(pending) == 0 {
 				break

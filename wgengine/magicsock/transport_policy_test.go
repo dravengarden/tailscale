@@ -339,11 +339,8 @@ func TestResumeDirectResponse(t *testing.T) {
 	ep.updateDiscoKey(key.NewDisco().Public())
 	c.peerMap.upsertEndpoint(ep, key.DiscoPublic{})
 	c.TrackResumePeers([]key.NodePublic{peer})
-	var packet [device.MessageInitiationSize]byte
-	binary.LittleEndian.PutUint32(packet[:], device.MessageInitiationType)
 	for _, index := range []uint32{8, 7} {
-		binary.LittleEndian.PutUint32(packet[4:], index)
-		c.sendResume(ep, packet[:])
+		c.noteResumeIndex(peer, index)
 	}
 	var cache epAddrEndpointCache
 	var buf [device.MessageResponseSize]byte
