@@ -277,6 +277,7 @@ func TestWorkerSocketBelowRecoveryFloor(t *testing.T) {
 	p := f.proj
 	p.TrustEpoch, p.PolicyRevision = 2, 2
 	c := recoveryClient(t, f, RecoveryConfig{HawkID: "peer"})
+	tracker := attachHealth(t, c)
 	if err := c.ImportRecovery(encoded(t, signRecovery(t, f, p, sk))); err != nil {
 		t.Fatal(err)
 	}
@@ -369,6 +370,9 @@ func TestWorkerSocketBelowRecoveryFloor(t *testing.T) {
 		case <-pongs:
 		case <-time.After(4 * time.Second):
 			t.Fatalf("waiting for socket %d: sockets=%d connected=%v peers=%d", n, sockets.Load(), c.Connected(), len(c.LastNetMap().Peers))
+		}
+		if tracker.GetInPollNetMap() != ready {
+			t.Fatalf("socket %d health disagrees with expected readiness %v", n, ready)
 		}
 		if sockets.Load() != n || c.Connected() != ready || len(c.LastNetMap().Peers) != peers {
 			t.Fatalf("sockets=%d connected=%v peers=%d, want %d %v %d", sockets.Load(), c.Connected(), len(c.LastNetMap().Peers), n, ready, peers)

@@ -231,6 +231,7 @@ func (c *ControlClient) applyProjection(msg controlServerMsg, now time.Time, wor
 			c.awaitingSnapshot = true
 		}
 		c.sessionReady = false
+		c.syncHealthLocked()
 	}
 	c.mu.Unlock()
 	if c.cfg.Telemetry != nil {

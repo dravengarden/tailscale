@@ -135,6 +135,7 @@ type ControlClient struct {
 	revoked            bool
 	closed             bool
 	lkgFailedClosed    bool
+	healthConnected    bool
 	sessionReady       bool
 	sessionBelowFloor  bool // Worker projection refused; scoped to activeConn
 	awaitingSnapshot   bool // survives reconnect until the new initial list is processed
@@ -311,6 +312,10 @@ func (c *ControlClient) SetPaused(paused bool) {
 	c.mu.Lock()
 	wasPaused := c.paused
 	c.paused = paused
+	if paused {
+		c.sessionReady = false
+		c.syncHealthLocked()
+	}
 	conn := c.activeConn
 	c.mu.Unlock()
 	// LocalBackend can pause us while holding its own lock. Never wait
@@ -338,6 +343,7 @@ func (c *ControlClient) Shutdown() {
 		return
 	}
 	c.closed = true
+	c.syncHealthLocked()
 	started := c.started
 	conn := c.activeConn
 	c.mu.Unlock()
@@ -407,7 +413,21 @@ func (c *ControlClient) SetIPForwardingBroken(_ bool) {}
 func (c *ControlClient) Connected() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.activeConn != nil && c.sessionReady && !c.awaitingSnapshot && !c.revoked && !c.closed && !c.lkgFailedClosed && c.lastNetMap != nil
+	return c.connectedLocked()
+}
+
+// Serialize the signal with every change in Connected, including session
+// teardown. A pong can refresh a usable session but never revive one.
+func (c *ControlClient) syncHealthLocked() {
+	connected := c.connectedLocked()
+	if c.opts.HealthTracker != nil && connected != c.healthConnected {
+		c.healthConnected = connected
+		c.opts.HealthTracker.SetControlWSConnected(c.id, connected)
+	}
+}
+
+func (c *ControlClient) connectedLocked() bool {
+	return !c.paused && c.activeConn != nil && c.sessionReady && !c.awaitingSnapshot && !c.revoked && !c.closed && !c.lkgFailedClosed && c.lastNetMap != nil
 }
 
 // LastNetMap returns the most recently verified and built `*netmap.NetworkMap`.
@@ -652,6 +672,7 @@ func (c *ControlClient) runOneSession() (bool, error) {
 	c.activeConn = conn
 	c.sessionReady = false
 	c.sessionBelowFloor = false
+	c.syncHealthLocked()
 	c.mu.Unlock()
 	refreshPeers := false
 	defer func() {
@@ -659,6 +680,7 @@ func (c *ControlClient) runOneSession() (bool, error) {
 		if c.activeConn == conn {
 			c.activeConn = nil
 			c.sessionReady = false
+			c.syncHealthLocked()
 		}
 		c.mu.Unlock()
 		if refreshPeers {
@@ -684,6 +706,7 @@ func (c *ControlClient) runOneSession() (bool, error) {
 	c.mu.Lock()
 	if c.activeConn == conn && c.delivery == nil {
 		c.sessionReady = true
+		c.syncHealthLocked()
 	}
 	c.mu.Unlock()
 	// Proactively check cert/projection renewal immediately on connect (e.g., if
@@ -754,7 +777,11 @@ func (c *ControlClient) runOneSession() (bool, error) {
 					return
 				}
 			case <-c.updateNotifyCh:
-				if c.endpointDebounce <= 0 {
+				c.mu.Lock()
+				homeChanged := c.selfHomeDERP != c.lastPublished.homeDERP
+				c.mu.Unlock()
+				if homeChanged || c.endpointDebounce <= 0 {
+					stopDebounce()
 					if err := c.sendRuntimeUpdate(sessCtx, conn, false); err != nil {
 						writeErrCh <- err
 						sessCancel()
@@ -795,6 +822,11 @@ func (c *ControlClient) runOneSession() (bool, error) {
 			continue
 		}
 		if string(data) == "pong" {
+			c.mu.Lock()
+			if c.opts.HealthTracker != nil && c.connectedLocked() {
+				c.opts.HealthTracker.SetControlWSConnected(c.id, true)
+			}
+			c.mu.Unlock()
 			c.workerPong()
 			select {
 			case pongCh <- struct{}{}:
@@ -856,6 +888,7 @@ func (c *ControlClient) enforceLeaseLocked(wallNowMs uint64, monoNow time.Time) 
 	c.lkgFailedClosed = true
 	clear(c.verifiedPeers)
 	c.lastNetMap = nil
+	c.syncHealthLocked()
 	c.mu.Unlock()
 	if !alreadyFailed {
 		c.emitFailClosedStatus(prevNetMap, errors.New("controlws: LKG lease expired (fail-closed)"))
@@ -1038,6 +1071,7 @@ func (c *ControlClient) handleServerMessageLocked(data []byte) bool {
 				c.sessionBelowFloor = true
 				c.awaitingSnapshot = true
 			}
+			c.syncHealthLocked()
 			c.mu.Unlock()
 			if err == nil {
 				c.delivery.lastWorker = now
@@ -1073,6 +1107,7 @@ func (c *ControlClient) handleServerMessageLocked(data []byte) bool {
 				(msg.Type == "runtime_update" && msg.Runtime != nil && msg.Runtime.StableID == self.StableID) {
 				c.mu.Lock()
 				c.awaitingSnapshot = false
+				c.syncHealthLocked()
 				c.mu.Unlock()
 			}
 		}
@@ -1218,6 +1253,7 @@ func (c *ControlClient) rebuildAndPublish(proj *SecurityProjection) {
 
 	c.mu.Lock()
 	c.lastNetMap = nm
+	c.syncHealthLocked()
 	c.mu.Unlock()
 	c.persistCache(peersCopy)
 
@@ -1251,6 +1287,7 @@ func (c *ControlClient) revokeLocked() {
 	c.revoked = true
 	clear(c.verifiedPeers)
 	c.lastNetMap = nil
+	c.syncHealthLocked()
 	c.mu.Unlock()
 
 	c.checkListenerLocked()

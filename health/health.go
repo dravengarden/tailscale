@@ -110,6 +110,7 @@ type Tracker struct {
 	checkForUpdates bool
 	applyUpdates    opt.Bool
 
+	controlWSOwner              int64
 	inMapPoll                   bool
 	inMapPollSince              time.Time
 	lastMapPollEndedAt          time.Time
@@ -767,15 +768,47 @@ func (t *Tracker) SetOutOfPollNetMap() {
 	t.selfCheckLocked()
 }
 
-// GetInPollNetMap reports whether the client has an open
-// HTTP long poll open to the control plane.
-func (t *Tracker) GetInPollNetMap() bool {
-	if t.nil() {
-		return false
+// SetControlWSConnected records a usable control WebSocket or a keepalive
+// response on it. Keep it separate from the ordinary HTTP map poll: a
+// retiring control client must not clear its replacement's health.
+func (t *Tracker) SetControlWSConnected(clientID int64, connected bool) {
+	if t.nil() || clientID == 0 {
+		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.inMapPoll
+	if connected {
+		t.controlWSOwner = clientID
+		if !t.inMapPoll {
+			t.lastStreamedMapResponse = t.now()
+		}
+	} else {
+		if t.controlWSOwner != clientID {
+			return
+		}
+		t.controlWSOwner = 0
+		if !t.inMapPoll {
+			t.lastMapPollEndedAt = t.now()
+		}
+	}
+	t.selfCheckLocked()
+}
+
+// GetInPollNetMap reports whether a control map stream is active.
+func (t *Tracker) GetInPollNetMap() bool {
+	connected, _ := t.MapPollState()
+	return connected
+}
+
+// MapPollState reports control connectivity and whether it is supplied
+// by controlws alone. A standard map poll always uses ordinary DERP policy.
+func (t *Tracker) MapPollState() (connected, viaControlWS bool) {
+	if t.nil() {
+		return false, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.inMapPoll || t.controlWSOwner != 0, !t.inMapPoll && t.controlWSOwner != 0
 }
 
 // SetMagicSockDERPHome notes what magicsock's view of its home DERP is.
@@ -1149,7 +1182,8 @@ func (t *Tracker) updateBuiltinWarnablesLocked() {
 	recentlyOn := now.Sub(t.ipnWantRunningLastTrue) < 5*time.Second
 
 	homeDERP := t.derpHomeRegion
-	if recentlyOn || !t.inMapPoll {
+	inPoll := t.inMapPoll || t.controlWSOwner != 0
+	if recentlyOn || !inPoll {
 		// If user just turned Tailscale on, don't warn for a bit.
 		// Also, if we're not in a map poll, that means we don't yet
 		// have a DERPMap or aren't in a state where we even want
@@ -1207,7 +1241,7 @@ func (t *Tracker) updateBuiltinWarnablesLocked() {
 		t.setHealthyLocked(LoginStateWarnable)
 	}
 
-	if !t.inMapPoll && (t.lastMapPollEndedAt.IsZero() || now.Sub(t.lastMapPollEndedAt) > 10*time.Second) {
+	if !inPoll && (t.lastMapPollEndedAt.IsZero() || now.Sub(t.lastMapPollEndedAt) > 10*time.Second) {
 		t.setUnhealthyLocked(notInMapPollWarnable, nil)
 		return
 	} else {
