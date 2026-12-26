@@ -89,8 +89,9 @@ type Tracker struct {
 
 	testClock tstime.Clock // nil means use time.Now / tstime.StdClock{}
 
-	eventClient *eventbus.Client
-	changePub   *eventbus.Publisher[Change]
+	eventClient           *eventbus.Client
+	changePub             *eventbus.Publisher[Change]
+	controlWSConnectedPub *eventbus.Publisher[ControlWSConnected]
 
 	// mu guards everything that follows.
 	mu sync.Mutex
@@ -152,8 +153,9 @@ func NewTracker(bus *eventbus.Bus) *Tracker {
 
 	ec := bus.Client("health.Tracker")
 	t := &Tracker{
-		eventClient: ec,
-		changePub:   eventbus.Publish[Change](ec),
+		eventClient:           ec,
+		changePub:             eventbus.Publish[Change](ec),
+		controlWSConnectedPub: eventbus.Publish[ControlWSConnected](ec),
 	}
 	t.timer = t.clock().AfterFunc(time.Minute, t.timerSelfCheck)
 
@@ -768,6 +770,10 @@ func (t *Tracker) SetOutOfPollNetMap() {
 	t.selfCheckLocked()
 }
 
+// ControlWSConnected signals a newly usable control WebSocket. Keepalive
+// responses on the same session do not generate events.
+type ControlWSConnected struct{}
+
 // SetControlWSConnected records a usable control WebSocket or a keepalive
 // response on it. Keep it separate from the ordinary HTTP map poll: a
 // retiring control client must not clear its replacement's health.
@@ -778,6 +784,9 @@ func (t *Tracker) SetControlWSConnected(clientID int64, connected bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if connected {
+		if t.controlWSOwner != clientID && t.controlWSConnectedPub != nil {
+			t.controlWSConnectedPub.Publish(ControlWSConnected{})
+		}
 		t.controlWSOwner = clientID
 		if !t.inMapPoll {
 			t.lastStreamedMapResponse = t.now()

@@ -389,6 +389,7 @@ type Conn struct {
 	everHadKey         bool            // whether we ever had a non-zero private key
 	lastWSHomeChange   time.Time
 	wsHomeRetry        *time.Timer
+	wsHomePending      bool               // suppressed move awaiting a live netcheck after the hold
 	myDerp             int                // nearest DERP region ID; 0 means none/unknown
 	homeless           bool               // if true, don't try to find & stay conneted to a DERP home (myDerp will stay 0)
 	derpStarted        chan struct{}      // closed on first connection to DERP; for tests & cleaner Close
@@ -745,6 +746,7 @@ func NewConn(opts Options) (*Conn, error) {
 
 	c.netMon = opts.NetMon
 	c.health = opts.HealthTracker
+	eventbus.SubscribeFunc(ec, func(health.ControlWSConnected) { c.resumeWSHomeRetry() })
 	c.extraRootCAs = opts.ExtraRootCAs
 	c.derpAppName = opts.DERPAppName
 	c.getPeerByKey = opts.PeerByKeyFunc
@@ -2955,6 +2957,7 @@ func (c *Conn) SetPrivateKey(privateKey key.NodePrivate) error {
 		c.logf("magicsock: SetPrivateKey called (init)")
 		go c.ReSTUN("set-private-key")
 	} else if newKey.IsZero() {
+		c.wsHomePending = false
 		c.logf("magicsock: SetPrivateKey called (zeroed)")
 		c.closeAllDerpLocked("zero-private-key")
 		c.stopPeriodicReSTUNTimerLocked()

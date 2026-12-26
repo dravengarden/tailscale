@@ -181,6 +181,9 @@ func (c *Conn) maybeSetNearestDERP(report *netcheck.Report, force bool) (preferr
 	}
 	c.mu.Lock()
 	myDerp := c.myDerp
+	if connectedToControl && c.wsHomeRetry == nil {
+		c.wsHomePending = false
+	}
 	c.mu.Unlock()
 	if !connectedToControl && !force {
 		if myDerp != 0 {
@@ -220,6 +223,7 @@ func (c *Conn) maybeSetNearestDERP(report *netcheck.Report, force bool) (preferr
 		const hold = 30 * time.Second
 		if remaining := hold - time.Since(c.lastWSHomeChange); remaining > 0 {
 			if c.wsHomeRetry == nil && !c.closed && !c.privateKey.IsZero() {
+				c.wsHomePending = true
 				c.wsHomeRetry = time.AfterFunc(remaining, c.retryWSHome)
 			}
 			c.mu.Unlock()
@@ -245,6 +249,18 @@ func (c *Conn) retryWSHome() {
 	c.mu.Lock()
 	c.wsHomeRetry = nil
 	c.mu.Unlock()
+	c.resumeWSHomeRetry()
+}
+
+// If control is down at expiry, wait for a connection event without
+// waking an idle device. Only a live report consumes the pending probe.
+func (c *Conn) resumeWSHomeRetry() {
+	c.mu.Lock()
+	ready := c.wsHomePending && c.wsHomeRetry == nil && !c.closed && !c.privateKey.IsZero()
+	c.mu.Unlock()
+	if !ready {
+		return
+	}
 	if _, viaWS := c.health.MapPollState(); viaWS {
 		c.ReSTUN("controlws-home-recheck")
 	}

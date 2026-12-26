@@ -166,6 +166,15 @@ func testTwoRelays(t *testing.T, live bool) {
 			defer c.mu.Unlock()
 			return c.wsHomeRetry != nil && c.myDerp == 901
 		})
+		// Lose control across expiry. An idle node has no periodic
+		// netcheck that could otherwise discover the restored region.
+		h.SetControlWSConnected(1, false)
+		wait(func() bool {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return c.wsHomeRetry == nil
+		})
+		h.SetControlWSConnected(1, true)
 		wait(func() bool {
 			c.mu.Lock()
 			home := c.myDerp
