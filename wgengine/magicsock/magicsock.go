@@ -382,11 +382,13 @@ type Conn struct {
 	transportPeerKeys  sync.Map                            // stable node ID -> current authenticated node key
 	transportEndpoints sync.Map                            // node key -> immutable authenticated endpoint slice, including deltas
 
-	filt               *filter.Filter     // from last SetFilter
-	relayClientEnabled bool               // whether we can allocate UDP relay endpoints on UDP relay servers or receive CallMeMaybeVia messages from peers
-	lastFlags          debugFlags         // at time of last SetNetworkMap
-	privateKey         key.NodePrivate    // WireGuard private key for this node
-	everHadKey         bool               // whether we ever had a non-zero private key
+	filt               *filter.Filter  // from last SetFilter
+	relayClientEnabled bool            // whether we can allocate UDP relay endpoints on UDP relay servers or receive CallMeMaybeVia messages from peers
+	lastFlags          debugFlags      // at time of last SetNetworkMap
+	privateKey         key.NodePrivate // WireGuard private key for this node
+	everHadKey         bool            // whether we ever had a non-zero private key
+	lastWSHomeChange   time.Time
+	wsHomeRetry        *time.Timer
 	myDerp             int                // nearest DERP region ID; 0 means none/unknown
 	homeless           bool               // if true, don't try to find & stay conneted to a DERP home (myDerp will stay 0)
 	derpStarted        chan struct{}      // closed on first connection to DERP; for tests & cleaner Close
@@ -3771,6 +3773,9 @@ func (c *Conn) Close() error {
 		return nil
 	}
 	c.closing.Store(true)
+	if c.wsHomeRetry != nil {
+		c.wsHomeRetry.Stop()
+	}
 	if c.derpCleanupTimerArmed {
 		c.derpCleanupTimer.Stop()
 	}

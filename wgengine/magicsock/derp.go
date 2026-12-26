@@ -173,11 +173,11 @@ func (c *Conn) maybeSetNearestDERP(report *netcheck.Report, force bool) (preferr
 	// a cached netmap with a previous DERP server. Retaining the previous DERP
 	// makes it easier for other nodes to find each other when control is not
 	// available.
-	var connectedToControl bool
+	var connectedToControl, viaControlWS bool
 	if testenv.InTest() && !checkControlHealthDuringNearestDERPInTests {
 		connectedToControl = true
 	} else {
-		connectedToControl = c.health.GetInPollNetMap()
+		connectedToControl, viaControlWS = c.health.MapPollState()
 	}
 	c.mu.Lock()
 	myDerp := c.myDerp
@@ -212,10 +212,26 @@ func (c *Conn) maybeSetNearestDERP(report *netcheck.Report, force bool) (preferr
 		}
 		c.mu.Unlock()
 	}
+	if viaControlWS && !force && myDerp != 0 && preferredDERP != 0 && preferredDERP != myDerp {
+		// Each controlws switch costs a Worker write and a fleet broadcast.
+		// Limit actual moves, not announcements: peers must never be told
+		// to use an old home. Reprobe instead of queuing a stale choice.
+		c.mu.Lock()
+		const hold = 30 * time.Second
+		if remaining := hold - time.Since(c.lastWSHomeChange); remaining > 0 {
+			if c.wsHomeRetry == nil && !c.closed && !c.privateKey.IsZero() {
+				c.wsHomeRetry = time.AfterFunc(remaining, c.retryWSHome)
+			}
+			c.mu.Unlock()
+			return myDerp
+		}
+		c.lastWSHomeChange = time.Now()
+		c.mu.Unlock()
+	}
 	if preferredDERP != myDerp {
 		c.logf(
 			"magicsock: home DERP changing from derp-%d [%dms] to derp-%d [%dms] (forced=%t)",
-			c.myDerp, report.RegionLatency[myDerp].Milliseconds(), preferredDERP, report.RegionLatency[preferredDERP].Milliseconds(), force)
+			myDerp, report.RegionLatency[myDerp].Milliseconds(), preferredDERP, report.RegionLatency[preferredDERP].Milliseconds(), force)
 	}
 	if !c.setNearestDERP(preferredDERP) {
 		preferredDERP = 0
@@ -223,6 +239,15 @@ func (c *Conn) maybeSetNearestDERP(report *netcheck.Report, force bool) (preferr
 		c.homeDERPChangedPub.Publish(HomeDERPChanged{Old: myDerp, New: preferredDERP})
 	}
 	return
+}
+
+func (c *Conn) retryWSHome() {
+	c.mu.Lock()
+	c.wsHomeRetry = nil
+	c.mu.Unlock()
+	if _, viaWS := c.health.MapPollState(); viaWS {
+		c.ReSTUN("controlws-home-recheck")
+	}
 }
 
 // HomeDERPChanged is an event sent on the [eventbus.Bus] when a new home DERP
