@@ -2,6 +2,7 @@ package magicsock
 
 import (
 	"context"
+	"encoding/binary"
 	"net/netip"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/sagernet/tailscale/tailcfg"
 	"github.com/sagernet/tailscale/tstime/mono"
 	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/wireguard-go/device"
 )
 
 func TestScopedDERPWriterRechecksQueuedAuthorization(t *testing.T) {
@@ -321,5 +323,46 @@ func TestLegacyFilteredMapUsesWarmApprovedRendezvous(t *testing.T) {
 	HookFallbackDERPRegions.Store(nil)
 	if region, allowed := c.selectPeerDERP(peer, 999); !allowed || region != 999 {
 		t.Fatal("unconfigured upstream behavior changed")
+	}
+}
+
+func TestResumeDirectResponse(t *testing.T) {
+	old := HookPeerTransportPolicy.Load()
+	t.Cleanup(func() { HookPeerTransportPolicy.Store(old) })
+	allowed := true
+	HookPeerTransportPolicy.Store(func(tailcfg.StableNodeID) PeerTransportPolicy { return PeerTransportPolicy{NativeUDP: allowed} })
+	peer := key.NewNode().Public()
+	c := newConn(t.Logf)
+	c.havePrivateKey.Store(true)
+	c.transportPeers.Store(peer, (&tailcfg.Node{StableID: "peer", Key: peer}).View())
+	ep := &endpoint{c: c, nodeID: 1, publicKey: peer}
+	ep.updateDiscoKey(key.NewDisco().Public())
+	c.peerMap.upsertEndpoint(ep, key.DiscoPublic{})
+	c.resumeResponses = map[uint32]key.NodePublic{7: peer}
+	var cache epAddrEndpointCache
+	var buf [device.MessageResponseSize]byte
+	binary.LittleEndian.PutUint32(buf[:], device.MessageResponseType)
+	receive := func(index uint32) bool {
+		binary.LittleEndian.PutUint32(buf[8:], index)
+		got, _, _, ok := c.receiveIP(buf[:], netip.MustParseAddrPort("192.0.2.1:12345"), &cache)
+		if ok {
+			auth := got.(*transportAuthorizedEndpoint)
+			if !auth.AuthorizePeer(peer.Raw32()) || auth.AuthorizePeer(key.NewNode().Public().Raw32()) {
+				t.Fatal("wrong authenticated identity")
+			}
+		}
+		return ok
+	}
+	if receive(8) || !receive(7) || cache.de != nil {
+		t.Fatal("invalid response lookup or unauthenticated cache entry")
+	}
+	allowed = false
+	if receive(7) {
+		t.Fatal("policy denied direct response")
+	}
+	allowed = true
+	c.ForgetResumeResponses()
+	if receive(7) {
+		t.Fatal("accepted stale index")
 	}
 }

@@ -203,3 +203,32 @@ func (c *Conn) ensurePeerPolicyDERPs() {
 		c.goDerpConnect(region)
 	}
 }
+
+// ReadyPeerRelay returns the authenticated rendezvous for a startup
+// handshake. A scoped pair can use a region other than either node's home.
+func (c *Conn) ReadyPeerRelay(peer key.NodePublic, home int) int {
+	region, ok := c.selectPeerDERP(peer, home)
+	if !ok || region <= 0 || !c.health.DERPRegionConnected(region) {
+		return 0
+	}
+	return region
+}
+
+// SendResumeInitiation uses the normal policy checks and relay writer
+// without starting discovery or sending redundant UDP copies.
+func (c *Conn) SendResumeInitiation(peer key.NodePublic, region int, sender uint32, packet []byte) {
+	c.mu.Lock()
+	if c.resumeResponses == nil {
+		c.resumeResponses = make(map[uint32]key.NodePublic)
+	}
+	c.resumeResponses[sender] = peer
+	c.mu.Unlock()
+	c.sendAddr(peerDERPAddress(region), peer, packet, false, false)
+}
+
+// ForgetResumeResponses drops all startup lookup hints.
+func (c *Conn) ForgetResumeResponses() {
+	c.mu.Lock()
+	c.resumeResponses = nil
+	c.mu.Unlock()
+}

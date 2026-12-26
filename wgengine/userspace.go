@@ -108,7 +108,8 @@ type userspaceEngine struct {
 	// is being routed over Tailscale.
 	isDNSIPOverTailscale syncs.AtomicValue[func(netip.Addr) bool]
 
-	wgLock sync.Mutex // serializes all wgdev operations; see lock order comment below
+	resumeOnce sync.Once
+	wgLock     sync.Mutex // serializes all wgdev operations; see lock order comment below
 
 	// peerForIPFn, if non-nil, is the callback installed via
 	// [userspaceEngine.SetPeerForIPFunc]. peerForIP delegates to it

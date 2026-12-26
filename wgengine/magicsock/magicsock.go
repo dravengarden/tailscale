@@ -350,7 +350,8 @@ type Conn struct {
 
 	// peerMap tracks the networkmap Node entity for each peer
 	// by node key, node ID, and discovery key.
-	peerMap peerMap
+	peerMap         peerMap
+	resumeResponses map[uint32]key.NodePublic // guarded by mu, startup only
 
 	// relayManager manages allocation and handshaking of
 	// [tailscale.com/net/udprelay.Server] endpoints.
@@ -2000,6 +2001,21 @@ func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCach
 	} else {
 		c.mu.Lock()
 		de, ok := c.peerMap.endpointForEpAddr(src)
+		// A peer may answer a relayed startup handshake on a still
+		// trusted direct path before discovery has rebuilt our cache.
+		// Never cache this source based on an unauthenticated index.
+		if !ok && !src.vni.IsSet() && len(b) == device.MessageResponseSize &&
+			binary.LittleEndian.Uint32(b) == device.MessageResponseType {
+			// WG response header: type, sender index, receiver index.
+			if peer, pending := c.resumeResponses[binary.LittleEndian.Uint32(b[8:])]; pending {
+				candidate, known := c.peerMap.endpointForNodeKey(peer)
+				c.mu.Unlock()
+				if known && c.permitsNativePeer(peer, false) && c.permitsPeerAddress(peer, src.ap) {
+					return &transportAuthorizedEndpoint{endpoint: candidate, source: src.ap, packetBytes: size}, size, false, true
+				}
+				return nil, 0, false, false
+			}
+		}
 		c.mu.Unlock()
 		if !ok {
 			if HookPeerTransportPolicy.Load() != nil {

@@ -7,6 +7,7 @@ import (
 	"github.com/sagernet/tailscale/health"
 	"github.com/sagernet/tailscale/net/netcheck"
 	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/types/key"
 	"github.com/sagernet/tailscale/util/eventbus"
 )
 
@@ -41,5 +42,23 @@ func TestDERPPolicyRemovesCachedAndReportedHome(t *testing.T) {
 	c.SetDERPMapWithoutReSTUN(&tailcfg.DERPMap{Regions: map[int]*tailcfg.DERPRegion{999: {RegionID: 999}}})
 	if got := c.maybeSetNearestDERP(&netcheck.Report{PreferredDERP: 999}, true); got != 0 {
 		t.Fatalf("empty approved map did not fail closed: %d", got)
+	}
+}
+
+func TestReadyPeerRelayRequiresAuthenticatedPairRegion(t *testing.T) {
+	old := HookPeerTransportPolicy.Load()
+	t.Cleanup(func() { HookPeerTransportPolicy.Store(old) })
+	HookPeerTransportPolicy.Store(func(tailcfg.StableNodeID) PeerTransportPolicy { return PeerTransportPolicy{DERPRegions: []int{17}} })
+	peer := key.NewNode().Public()
+	c := newConn(t.Logf)
+	c.transportPeers.Store(peer, (&tailcfg.Node{StableID: "peer", Key: peer}).View())
+	c.health = health.NewTracker(eventbus.New())
+	c.health.SetDERPRegionConnectedState(23, true)
+	if got := c.ReadyPeerRelay(peer, 23); got != 0 {
+		t.Fatalf("used wrong region %d", got)
+	}
+	c.health.SetDERPRegionConnectedState(17, true)
+	if got := c.ReadyPeerRelay(peer, 23); got != 17 {
+		t.Fatalf("missing pair relay: %d", got)
 	}
 }
