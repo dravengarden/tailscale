@@ -851,6 +851,17 @@ func (t *Tracker) NoteMapRequestHeard(mr *tailcfg.MapRequest) {
 	t.selfCheckLocked()
 }
 
+// DERPRegionConnected reports whether the reader has received server info
+// on the current connection and has not since disconnected.
+func (t *Tracker) DERPRegionConnected(region int) bool {
+	if t.nil() {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.derpRegionConnected[region]
+}
+
 func (t *Tracker) SetDERPRegionConnectedState(region int, connected bool) {
 	if t.nil() {
 		return
