@@ -388,9 +388,9 @@ func (c *Client) connect(ctx context.Context, caller string) (client *derp.Clien
 	defer func() {
 		if err != nil {
 			if ctx.Err() != nil {
-				err = fmt.Errorf("%v: %v", ctx.Err(), err)
+				err = fmt.Errorf("%v: %w", ctx.Err(), err)
 			}
-			err = fmt.Errorf("%s connect to %v: %v", caller, c.targetString(reg), err)
+			err = fmt.Errorf("%s connect to %v: %w", caller, c.targetString(reg), err)
 			if tcpConn != nil {
 				go tcpConn.Close()
 			}

@@ -407,7 +407,8 @@ type Conn struct {
 	// home connection, or what was once our home), then we
 	// remember that route here to optimistically use instead of
 	// creating a new DERP connection back to their home.
-	derpRoute map[key.NodePublic]derpRoute
+	derpRoute  map[key.NodePublic]derpRoute
+	relayHints syncs.Map[key.NodePublic, relayHint]
 
 	// peerLastDerp tracks which DERP node we last used to speak with a
 	// peer. It's only used to quiet logging, so we only log on change.
@@ -3360,6 +3361,7 @@ func (c *Conn) updateNodes(self tailcfg.NodeView, peers []tailcfg.NodeView) (pee
 			c.transportPeers.Delete(prev.Key())
 			c.transportDiscoKeys.Delete(prev.Key())
 			delete(c.derpRoute, prev.Key())
+			c.relayHints.Delete(prev.Key())
 			delete(c.peerLastDerp, prev.Key())
 		}
 	}
@@ -3532,6 +3534,7 @@ func (c *Conn) UpsertPeer(n tailcfg.NodeView) {
 		c.transportPeers.Delete(prev.Key())
 		c.transportDiscoKeys.Delete(prev.Key())
 		delete(c.derpRoute, prev.Key())
+		c.relayHints.Delete(prev.Key())
 		delete(c.peerLastDerp, prev.Key())
 	}
 	hadPeers := len(c.peersByID) > 0
@@ -3583,6 +3586,7 @@ func (c *Conn) RemovePeer(nid tailcfg.NodeID) {
 	c.transportPeers.Delete(prev.Key())
 	c.transportDiscoKeys.Delete(prev.Key())
 	delete(c.derpRoute, prev.Key())
+	c.relayHints.Delete(prev.Key())
 	delete(c.peerLastDerp, prev.Key())
 	if ep, ok := c.peerMap.endpointForNodeID(nid); ok {
 		c.peerMap.deleteEndpoint(ep)
@@ -4077,10 +4081,12 @@ func (c *Conn) rebind(curPortFate currentPortFate) error {
 	return nil
 }
 
+// NetworkChanged shortens relay waits only for actual network changes.
+func (c *Conn) NetworkChanged() { c.relayQuota.Reset() }
+
 // Rebind closes and re-binds the UDP sockets and resets the DERP connection.
 // It should be followed by a call to ReSTUN.
 func (c *Conn) Rebind() {
-	c.relayQuota.Reset()
 	metricRebindCalls.Add(1)
 	if err := c.rebind(keepCurrentPort); err != nil {
 		c.logf("%v", err)

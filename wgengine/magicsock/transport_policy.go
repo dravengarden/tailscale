@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"net/netip"
 	"slices"
+	"time"
 
 	"github.com/sagernet/tailscale/syncs"
 	"github.com/sagernet/tailscale/tailcfg"
@@ -148,9 +149,17 @@ func (c *Conn) selectPeerDERP(peer key.NodePublic, region int) (int, bool) {
 	}
 	// The peer's home announcement can lag failover. Use only an
 	// authenticated standby already allowed for this pair.
-	if c.relayQuota.Blocked(region) {
+	if c.relayQuota.Blocked(region) && c.relayUnavailable(region) {
+		hint, _ := c.relayHints.Load(peer)
+		now := time.Now()
+		usable := func(alt int) bool {
+			return alt != region && !now.Before(hint.gone[alt]) && !c.relayUnavailable(alt) && c.health.DERPRegionConnected(alt)
+		}
+		if hint.last != 0 && slices.Contains(p.DERPRegions, hint.last) && usable(hint.last) {
+			return hint.last, true
+		}
 		for _, alt := range p.DERPRegions {
-			if alt != region && !c.relayQuota.Blocked(alt) && c.health.DERPRegionConnected(alt) {
+			if usable(alt) {
 				return alt, true
 			}
 		}

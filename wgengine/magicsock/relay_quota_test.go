@@ -5,14 +5,22 @@
 package magicsock
 
 import (
+	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/coder/websocket"
 	"github.com/sagernet/tailscale/derp/derphttp"
+	"github.com/sagernet/tailscale/derp/derpserver"
 	"github.com/sagernet/tailscale/health"
+	"github.com/sagernet/tailscale/net/netcheck"
 	"github.com/sagernet/tailscale/net/netmon"
+	"github.com/sagernet/tailscale/syncs"
 	"github.com/sagernet/tailscale/tailcfg"
 	"github.com/sagernet/tailscale/types/key"
 	"github.com/sagernet/tailscale/util/eventbus"
@@ -63,12 +71,161 @@ func TestRelayQuotaStandbyAndReset(t *testing.T) {
 	next := dm.Clone()
 	next.Regions[17].RegionCode = "new"
 	c.SetDERPMapWithoutReSTUN(next)
-	if c.relayQuota.Blocked(17) {
-		t.Fatal("changed map retained cooldown")
+	if !c.relayQuota.Blocked(17) {
+		t.Fatal("map change bypassed retry minimum")
 	}
-	refuse()
 	c.SetNetworkUp(false)
-	if c.relayQuota.Blocked(17) {
-		t.Fatal("network change retained cooldown")
+	if !c.relayQuota.Blocked(17) {
+		t.Fatal("network change bypassed retry minimum")
+	}
+}
+
+func quotaReader(t *testing.T, canary bool) *Conn {
+	t.Helper()
+	var legacy atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if canary {
+			ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"derp"}})
+			if err == nil {
+				ws.Close(4029, "quota")
+			}
+			return
+		}
+		w.Header().Set("Retry-After", "1800")
+		w.WriteHeader(429)
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(derphttp.HookQuotaShedRetryAfter.SetForTest(func(id int, d time.Duration) {
+		if canary && d == 0 {
+			legacy.Store(true)
+		}
+	}))
+	t.Cleanup(derphttp.HookWebSocketRegionPolicy.SetForTest(func(int, *tailcfg.DERPNode, string) (string, bool) {
+		if legacy.Load() {
+			return "", false
+		}
+		return "ws" + strings.TrimPrefix(srv.URL, "http"), true
+	}))
+	c := newConn(t.Logf)
+	bus := eventbus.New()
+	t.Cleanup(bus.Close)
+	c.health = health.NewTracker(bus)
+	client := bus.Client("home")
+	t.Cleanup(client.Close)
+	c.homeDERPChangedPub = eventbus.Publish[HomeDERPChanged](client)
+	dm := &tailcfg.DERPMap{Regions: map[int]*tailcfg.DERPRegion{17: {RegionID: 17}, 18: {RegionID: 18}, 19: {RegionID: 19, NoMeasureNoHome: true}}}
+	if canary {
+		server := derpserver.New(key.NewNode(), t.Logf)
+		t.Cleanup(func() { server.Close() })
+		legacyServer := httptest.NewTLSServer(derpserver.Handler(server))
+		t.Cleanup(legacyServer.Close)
+		addr := legacyServer.Listener.Addr().(*net.TCPAddr)
+		dm.Regions[17].Nodes = []*tailcfg.DERPNode{{Name: "test", RegionID: 17, HostName: addr.IP.String(), IPv4: addr.IP.String(), IPv6: "none", DERPPort: addr.Port, InsecureForTests: true}}
+	}
+	c.SetDERPMapWithoutReSTUN(dm)
+	c.myDerp = 17
+	c.endpointsUpdateActive = true
+	dc := derphttp.NewRegionClient(key.NewNode(), t.Logf, netmon.NewStatic(), func() *tailcfg.DERPRegion { return dm.Regions[17] })
+	dc.RelayQuota = &c.relayQuota
+	ctx, cancel := context.WithCancel(t.Context())
+	wg := syncs.NewWaitGroupChan()
+	wg.Add(1)
+	go c.runDerpReader(ctx, 17, dc, wg, syncs.ClosedChan())
+	t.Cleanup(func() { cancel(); dc.Close(); <-wg.DoneChan() })
+	for end := time.Now().Add(2 * time.Second); !c.relayQuota.Blocked(17) || canary && !legacy.Load(); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("no refusal")
+		}
+	}
+	return c
+}
+
+func TestRelayQuotaCanaryClose(t *testing.T) {
+	c := quotaReader(t, true)
+	for end := time.Now().Add(2 * time.Second); !c.health.DERPRegionConnected(17); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("reader did not receive legacy server info")
+		}
+	}
+	old := HookFallbackDERPRegions.Load()
+	defer HookFallbackDERPRegions.Store(old)
+	HookFallbackDERPRegions.Store(func() []int { return []int{17, 18} })
+	if id, ok := c.selectPeerDERP(key.NewNode().Public(), 17); !ok || id != 17 {
+		t.Fatal("legacy transport suppressed")
+	}
+}
+
+func TestRelayQuotaIdleHome(t *testing.T) {
+	c := quotaReader(t, false)
+	c.health.SetDERPRegionConnectedState(18, true)
+	for end := time.Now().Add(time.Second); ; time.Sleep(time.Millisecond) {
+		c.mu.Lock()
+		why := c.wantEndpointsUpdate
+		c.mu.Unlock()
+		if why == "derp-recv-error" {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("missing idle ReSTUN")
+		}
+	}
+	if got := c.pickDERPFallback(); got != 18 {
+		t.Errorf("fallback %d", got)
+	}
+	if got := c.maybeSetNearestDERP(&netcheck.Report{PreferredDERP: 17}, false); got != 18 {
+		t.Fatalf("idle home %d", got)
+	}
+}
+
+func TestRelayQuotaPeerRoute(t *testing.T) {
+	c := quotaReader(t, false)
+	old := HookFallbackDERPRegions.Load()
+	defer HookFallbackDERPRegions.Store(old)
+	HookFallbackDERPRegions.Store(func() []int { return []int{17, 18, 19} })
+	peer := key.NewNode().Public()
+	c.health.SetDERPRegionConnectedState(18, true)
+	c.health.SetDERPRegionConnectedState(19, true)
+	c.transportPeers.Store(peer, (&tailcfg.Node{StableID: "peer", Key: peer}).View())
+	c.addDerpPeerRoute(peer, 19, nil)
+	if id, ok := c.selectPeerDERP(peer, 17); !ok || id != 19 {
+		t.Fatalf("peer seen on last standby, selected %d", id)
+	}
+
+	c.notePeerGone(peer, 19, nil)
+	if id, ok := c.selectPeerDERP(peer, 17); !ok || id != 18 {
+		t.Fatalf("gone route selected: %d", id)
+	}
+	c.notePeerGone(peer, 18, nil)
+	if _, ok := c.selectPeerDERP(peer, 17); ok {
+		t.Fatal("all standbys reported peer gone")
+	}
+	c.addDerpPeerRoute(peer, 19, nil)
+	if id, ok := c.selectPeerDERP(peer, 17); !ok || id != 19 {
+		t.Fatal("fresh packet did not restore route")
+	}
+}
+
+func TestRelayQuotaAllRefused(t *testing.T) {
+	c := quotaReader(t, false)
+	dm := c.derpMapAtomic.Load()
+	dc := derphttp.NewRegionClient(key.NewNode(), t.Logf, netmon.NewStatic(), func() *tailcfg.DERPRegion { return dm.Regions[18] })
+	defer dc.Close()
+	dc.RelayQuota = &c.relayQuota
+	if dc.Connect(t.Context()) == nil || !c.relayQuota.Blocked(18) {
+		t.Fatal("missing second refusal")
+	}
+	if got := c.maybeSetNearestDERP(&netcheck.Report{PreferredDERP: 18}, false); got != 17 {
+		t.Fatalf("lost last home: %d", got)
+	}
+}
+
+func TestRelayQuotaPinnedHome(t *testing.T) {
+	c := quotaReader(t, false)
+	old := HookHomeDERPRegion.Load()
+	defer HookHomeDERPRegion.Store(old)
+	HookHomeDERPRegion.Store(func() int { return 17 })
+	c.health.SetDERPRegionConnectedState(18, true)
+	if got := c.maybeSetNearestDERP(&netcheck.Report{PreferredDERP: 18}, false); got != 17 {
+		t.Fatalf("escaped home policy: %d", got)
 	}
 }

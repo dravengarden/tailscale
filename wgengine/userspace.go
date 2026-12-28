@@ -1212,6 +1212,9 @@ func (e *userspaceEngine) linkChange(delta *netmon.ChangeDelta) {
 	}
 
 	e.magicConn.SetNetworkUp(up)
+	if delta.InterfaceIPsChanged || delta.DefaultInterfaceChanged || delta.AvailableProtocolsChanged {
+		e.magicConn.NetworkChanged()
+	}
 
 	why := "link-change-minor"
 	if delta.RebindLikelyRequired {

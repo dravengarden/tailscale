@@ -30,10 +30,11 @@ func TestRelayQuotaClock(t *testing.T) {
 			if q.Wait(t.Context(), 2) || !q.Wait(t.Context(), 1) {
 				t.Fatal("wrong region")
 			}
-			if d := time.Since(start); d < 30*time.Second || d > 33*time.Second {
+			if d := time.Since(start); delay != 30*time.Second || d < time.Minute || d > 66*time.Second {
 				t.Fatal(d)
 			}
-			q.Reset()
+			q.Connected(1)
+			time.Sleep(time.Minute)
 		}
 		var attempts int
 		for start := time.Now(); time.Since(start) < time.Hour; time.Sleep(5 * time.Second) {
@@ -61,8 +62,8 @@ func TestRelayQuotaClock(t *testing.T) {
 			} else {
 				cancel()
 			}
-			if !<-done || time.Since(start) != 0 {
-				t.Fatal("wait did not wake immediately")
+			if !<-done || (!reset && time.Since(start) != 0) || (reset && time.Since(start) > 15*time.Minute) {
+				t.Fatal("wait exceeded deadline")
 			}
 			cancel()
 		}
@@ -92,4 +93,42 @@ func TestRelayQuotaUpgrade(t *testing.T) {
 			t.Fatalf("HTTP %d: %d requests, want %d", status, calls.Load(), want)
 		}
 	}
+}
+
+func TestRelayQuotaSleep(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var q RelayQuota
+		var jump atomic.Int64
+		q.wallNow = func() time.Time { return time.Now().Add(time.Duration(jump.Load())).Round(0) }
+		q.refuse(1, time.Hour)
+		start := time.Now()
+		go func() { time.Sleep(time.Second); jump.Store(int64(time.Hour)) }()
+		q.Wait(t.Context(), 1)
+		if time.Since(start) > time.Minute || q.Blocked(1) {
+			t.Fatal("wall clock expiry ignored")
+		}
+		q.refuse(1, time.Hour)
+		jump.Store(0)
+		time.Sleep(15 * time.Minute)
+		if q.Blocked(1) {
+			t.Fatal("backwards jump prolonged wait")
+		}
+	})
+}
+
+func TestRelayQuotaResetFloor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var q RelayQuota
+		for i := range 6 {
+			q.refuse(1, time.Hour)
+			q.Reset()
+			d, _ := q.remaining(1)
+			if d < min(time.Minute<<i, 12*time.Minute) || d > 15*time.Minute || q.Blocked(2) {
+				t.Fatalf("reset %d left %v", i, d)
+			}
+			time.Sleep(d)
+			q.Blocked(1)
+			q.Connected(1)
+		}
+	})
 }

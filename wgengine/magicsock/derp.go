@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"maps"
 	"net"
@@ -39,6 +40,13 @@ import (
 // preferredDERPFrameTime, so update with care.
 const frameReceiveRecordRate = 5 * time.Second
 
+// Immutable snapshots let endpoint-locked senders consult reader hints
+// without acquiring Conn.mu. Writers serialize under Conn.mu.
+type relayHint struct {
+	last int
+	gone map[int]time.Time
+}
+
 // derpRoute is a route entry for a public key, saying that a certain
 // peer should be available at DERP regionID, as long as the
 // current connection for that regionID is dc. (but dc should not be
@@ -55,7 +63,29 @@ func (c *Conn) removeDerpPeerRoute(peer key.NodePublic, regionID int, dc *derpht
 	r2 := derpRoute{regionID, dc}
 	if r, ok := c.derpRoute[peer]; ok && r == r2 {
 		delete(c.derpRoute, peer)
+		h, _ := c.relayHints.Load(peer)
+		h.last = 0
+		if len(h.gone) == 0 {
+			c.relayHints.Delete(peer)
+		} else {
+			c.relayHints.Store(peer, h)
+		}
 	}
+}
+
+func (c *Conn) notePeerGone(peer key.NodePublic, region int, dc *derphttp.Client) {
+	c.removeDerpPeerRoute(peer, region, dc)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, known := c.transportPeers.Load(peer); !known {
+		return
+	}
+	h, _ := c.relayHints.Load(peer)
+	h.gone = maps.Clone(h.gone)
+	now := time.Now()
+	maps.DeleteFunc(h.gone, func(_ int, t time.Time) bool { return !now.Before(t) })
+	mak.Set(&h.gone, region, now.Add(30*time.Second))
+	c.relayHints.Store(peer, h)
 }
 
 // addDerpPeerRoute adds a DERP route entry, noting that peer was seen
@@ -65,6 +95,13 @@ func (c *Conn) addDerpPeerRoute(peer key.NodePublic, regionID int, dc *derphttp.
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	mak.Set(&c.derpRoute, peer, derpRoute{regionID, dc})
+	h, _ := c.relayHints.Load(peer)
+	h.last = regionID
+	if _, ok := h.gone[regionID]; ok {
+		h.gone = maps.Clone(h.gone)
+		delete(h.gone, regionID)
+	}
+	c.relayHints.Store(peer, h)
 }
 
 // fallbackDERPRegionForPeer returns the DERP region ID we might be able to use
@@ -111,6 +148,54 @@ var (
 //
 // c.mu must NOT be held.
 func (c *Conn) pickDERPFallback() int {
+	return c.quotaHome(c.pickDERPFallbackRaw())
+}
+
+// quotaHome keeps the current home when all alternatives are refused.
+// A configured home hook owns its allowlist and failover hysteresis.
+func (c *Conn) quotaHome(id int) int {
+	dm := c.derpMapAtomic.Load()
+	if dm == nil || !c.relayQuota.Unavailable(dm.Regions[id]) {
+		return id
+	}
+	c.mu.Lock()
+	current := c.myDerp
+	c.mu.Unlock()
+	if HookHomeDERPRegion.Load() != nil {
+		return id
+	}
+	candidates := dm.RegionIDs()
+	if hook := HookFallbackDERPRegions.Load(); hook != nil {
+		candidates = hook()
+	}
+	fallback := 0
+	for _, alt := range candidates {
+		reg := dm.Regions[alt]
+		if reg == nil || reg.NoMeasureNoHome || reg.Avoid || c.relayQuota.Unavailable(reg) {
+			continue
+		}
+		if alt == current || c.health.DERPRegionConnected(alt) {
+			return alt
+		}
+		if fallback == 0 {
+			fallback = alt
+		}
+	}
+	if fallback != 0 {
+		return fallback
+	}
+	if dm.Regions[current] != nil && slices.Contains(candidates, current) {
+		return current
+	}
+	return id
+}
+
+func (c *Conn) relayUnavailable(id int) bool {
+	dm := c.derpMapAtomic.Load()
+	return dm != nil && c.relayQuota.Unavailable(dm.Regions[id])
+}
+
+func (c *Conn) pickDERPFallbackRaw() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -206,6 +291,8 @@ func (c *Conn) maybeSetNearestDERP(report *netcheck.Report, force bool) (preferr
 		// Perhaps UDP is blocked. Pick a deterministic but arbitrary
 		// one.
 		preferredDERP = c.pickDERPFallback()
+	} else {
+		preferredDERP = c.quotaHome(preferredDERP)
 	}
 	if home := HookHomeDERPRegion.Load(); home != nil {
 		preferredDERP = home()
@@ -617,7 +704,6 @@ func (c *Conn) runDerpReader(ctx context.Context, regionID int, dc *derphttp.Cli
 	peerPresent := map[key.NodePublic]bool{}
 	bo := backoff.NewBackoff(fmt.Sprintf("derp-%d", regionID), c.logf, 5*time.Second)
 	var lastPacketTime time.Time
-	var lastPacketSrc key.NodePublic
 
 	for {
 		msg, connGen, err := dc.RecvDetail()
@@ -643,16 +729,21 @@ func (c *Conn) runDerpReader(ctx context.Context, regionID int, dc *derphttp.Cli
 
 			c.logf("magicsock: [%p] derp.Recv(derp-%d): %v", dc, regionID, err)
 
-			if c.relayQuota.Wait(ctx, regionID) {
+			// A socket close may switch transport. Resolve policy again before
+			// waiting, so the reader can immediately service a legacy writer.
+			quotaDial := errors.Is(err, derphttp.ErrRelayQuota)
+			// A quota close is followed by a local dial check. Reprobe
+			// once when that dial is refused, not on both errors.
+			if quotaDial || !c.relayQuota.Blocked(regionID) || !c.relayUnavailable(regionID) {
+				c.ReSTUN("derp-recv-error")
+			}
+			if quotaDial && c.relayUnavailable(regionID) {
+				c.relayQuota.Wait(ctx, regionID)
 				if ctx.Err() != nil {
 					return
 				}
 				continue
 			}
-
-			// If our DERP connection broke, it might be because our network
-			// conditions changed. Start that check.
-			c.ReSTUN("derp-recv-error")
 
 			// Back off a bit before reconnecting.
 			bo.BackOff(ctx, err)
@@ -673,6 +764,7 @@ func (c *Conn) runDerpReader(ctx context.Context, regionID int, dc *derphttp.Cli
 
 		switch m := msg.(type) {
 		case derp.ServerInfoMessage:
+			c.relayQuota.Connected(regionID)
 			c.health.SetDERPRegionConnectedState(regionID, true)
 			c.health.SetDERPRegionHealth(regionID, "") // until declared otherwise
 			c.logf("magicsock: derp-%d connected; connGen=%v", regionID, connGen)
@@ -688,14 +780,9 @@ func (c *Conn) runDerpReader(ctx context.Context, regionID int, dc *derphttp.Cli
 			if logDerpVerbose() {
 				c.logf("magicsock: got derp-%v packet: %q", regionID, m.Data)
 			}
-			// If this is a new sender we hadn't seen before, remember it and
-			// register a route for this peer.
-			if res.src != lastPacketSrc { // avoid map lookup w/ high throughput single peer
-				lastPacketSrc = res.src
-				if _, ok := peerPresent[res.src]; !ok {
-					peerPresent[res.src] = true
-					c.addDerpPeerRoute(res.src, regionID, dc)
-				}
+			if h, _ := c.relayHints.Load(res.src); h.last != regionID || !peerPresent[res.src] {
+				peerPresent[res.src] = true
+				c.addDerpPeerRoute(res.src, regionID, dc)
 			}
 			select {
 			case <-ctx.Done():
@@ -733,7 +820,8 @@ func (c *Conn) runDerpReader(ctx context.Context, regionID int, dc *derphttp.Cli
 				c.logf("[unexpected] magicsock: derp-%d peer %s gone, reason %v, removing route",
 					regionID, key.NodePublic(m.Peer).ShortString(), m.Reason)
 			}
-			c.removeDerpPeerRoute(key.NodePublic(m.Peer), regionID, dc)
+			delete(peerPresent, key.NodePublic(m.Peer))
+			c.notePeerGone(key.NodePublic(m.Peer), regionID, dc)
 			continue
 		default:
 			// Ignore.

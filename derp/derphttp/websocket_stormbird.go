@@ -178,7 +178,7 @@ func notifyQuotaShed(regionID int, retryAfter time.Duration) {
 
 func (q *RelayQuota) dialStormbirdWebsocket(ctx context.Context, regionID int, wsURL string) (net.Conn, error) {
 	if q.Blocked(regionID) {
-		return nil, errors.New("relay quota cooldown")
+		return nil, ErrRelayQuota
 	}
 	options, err := stormbirdWebsocketOptions(ctx, regionID, wsURL)
 	if err != nil {
@@ -192,6 +192,9 @@ func (q *RelayQuota) dialStormbirdWebsocket(ctx context.Context, regionID int, w
 				q.refuse(regionID, delay)
 			}
 			notifyQuotaShed(regionID, delay)
+			if delay > 0 {
+				return nil, fmt.Errorf("%w: %w", ErrRelayQuota, err)
+			}
 		}
 		return nil, err
 	}
