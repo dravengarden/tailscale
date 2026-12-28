@@ -6,12 +6,14 @@ package magicsock
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -82,7 +84,12 @@ func TestRelayQuotaStandbyAndReset(t *testing.T) {
 
 func quotaReader(t *testing.T, canary bool) *Conn {
 	t.Helper()
-	var legacy atomic.Bool
+	c, _ := quotaReaderClient(t, canary, new(atomic.Bool))
+	return c
+}
+
+func quotaReaderClient(t *testing.T, canary bool, legacy *atomic.Bool) (*Conn, *derphttp.Client) {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if canary {
 			ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"derp"}})
@@ -114,7 +121,7 @@ func quotaReader(t *testing.T, canary bool) *Conn {
 	t.Cleanup(client.Close)
 	c.homeDERPChangedPub = eventbus.Publish[HomeDERPChanged](client)
 	dm := &tailcfg.DERPMap{Regions: map[int]*tailcfg.DERPRegion{17: {RegionID: 17}, 18: {RegionID: 18}, 19: {RegionID: 19, NoMeasureNoHome: true}}}
-	if canary {
+	{
 		server := derpserver.New(key.NewNode(), t.Logf)
 		t.Cleanup(func() { server.Close() })
 		legacyServer := httptest.NewTLSServer(derpserver.Handler(server))
@@ -137,7 +144,7 @@ func quotaReader(t *testing.T, canary bool) *Conn {
 			t.Fatal("no refusal")
 		}
 	}
-	return c
+	return c, dc
 }
 
 func TestRelayQuotaCanaryClose(t *testing.T) {
@@ -228,4 +235,81 @@ func TestRelayQuotaPinnedHome(t *testing.T) {
 	if got := c.maybeSetNearestDERP(&netcheck.Report{PreferredDERP: 18}, false); got != 17 {
 		t.Fatalf("escaped home policy: %d", got)
 	}
+}
+
+func TestRelayQuotaLateLegacyWriter(t *testing.T) {
+	var legacy atomic.Bool
+	c, dc := quotaReaderClient(t, false, &legacy)
+	// Allow the reader to enter its long wait before changing policy.
+	time.Sleep(50 * time.Millisecond)
+	legacy.Store(true)
+	if err := dc.Send(key.NewNode().Public(), []byte("test")); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(2 * time.Second); !c.health.DERPRegionConnected(17); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("writer connected but reader never received server info")
+		}
+	}
+	legacy.Store(false)
+	if c.relayUnavailable(17) || !c.relayQuota.Blocked(17) {
+		t.Fatal("legacy server info must restore routing without lifting the upgrade limit")
+	}
+}
+
+type quotaRejection struct{}
+
+func (quotaRejection) RoundTrip(req *http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"1800"}}, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+}
+
+func TestRelayQuotaExpiredHome(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		old := http.DefaultTransport
+		http.DefaultTransport = quotaRejection{}
+		defer func() { http.DefaultTransport = old }()
+		defer derphttp.HookWebSocketRegionPolicy.SetForTest(func(int, *tailcfg.DERPNode, string) (string, bool) { return "ws://relay.test/ws", true })()
+		c := newConn(t.Logf)
+		dm := &tailcfg.DERPMap{Regions: map[int]*tailcfg.DERPRegion{17: {RegionID: 17}, 18: {RegionID: 18}}}
+		c.SetDERPMapWithoutReSTUN(dm)
+		refuse := func(id int) {
+			dc := derphttp.NewRegionClient(key.NewNode(), t.Logf, netmon.NewStatic(), func() *tailcfg.DERPRegion { return dm.Regions[id] })
+			defer dc.Close()
+			dc.RelayQuota = &c.relayQuota
+			if dc.Connect(t.Context()) == nil || !c.relayQuota.Blocked(id) {
+				t.Fatal("expected refusal")
+			}
+		}
+		c.myDerp = 17
+		refuse(17)
+		c.myDerp = c.quotaHome(17)
+		if c.myDerp != 18 {
+			t.Fatal("did not fail over")
+		}
+		// The old reader is gone. No call clears its expired dial deadline.
+		time.Sleep(16 * time.Minute)
+		if c.relayUnavailable(17) {
+			t.Error("expired region excluded forever")
+		}
+		refuse(18)
+		if got := c.quotaHome(18); got != 17 {
+			t.Fatalf("kept refused home %d", got)
+		}
+		refuse(17)
+		for range 10 {
+			if got := c.quotaHome(17); got != 18 {
+				t.Fatalf("flapped to %d", got)
+			}
+			time.Sleep(time.Second)
+		}
+		// At the next expiry only the first region is dialable, but it
+		// still has a grace period for a possible in-flight reconnect.
+		for c.relayQuota.Blocked(17) {
+			time.Sleep(time.Second)
+		}
+		refuse(18)
+		if got := c.quotaHome(18); got != 17 {
+			t.Fatalf("ignored dialable region during grace: %d", got)
+		}
+	})
 }

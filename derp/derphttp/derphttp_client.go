@@ -642,6 +642,13 @@ func (c *Client) connect(ctx context.Context, caller string) (client *derp.Clien
 		Connected: true,
 		LocalAddr: localAddr,
 	})
+	// A writer may have established legacy DERP while the reader was
+	// waiting for WebSocket quota. It must now read the server info.
+	if q := c.RelayQuota; q != nil {
+		q.mu.Lock()
+		q.wakeLocked()
+		q.mu.Unlock()
+	}
 	return c.client, c.connGen, nil
 }
 

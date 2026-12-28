@@ -168,10 +168,16 @@ func (c *Conn) quotaHome(id int) int {
 	if hook := HookFallbackDERPRegions.Load(); hook != nil {
 		candidates = hook()
 	}
-	fallback := 0
+	fallback, retry := 0, 0
 	for _, alt := range candidates {
 		reg := dm.Regions[alt]
-		if reg == nil || reg.NoMeasureNoHome || reg.Avoid || c.relayQuota.Unavailable(reg) {
+		if reg == nil || reg.NoMeasureNoHome || reg.Avoid {
+			continue
+		}
+		if c.relayQuota.Unavailable(reg) {
+			if retry == 0 && !c.relayQuota.Blocked(alt) {
+				retry = alt
+			}
 			continue
 		}
 		if alt == current || c.health.DERPRegionConnected(alt) {
@@ -183,6 +189,10 @@ func (c *Conn) quotaHome(id int) int {
 	}
 	if fallback != 0 {
 		return fallback
+	}
+	// During grace prefer a dialable region to a still-blocked home.
+	if retry != 0 && c.relayQuota.Blocked(current) {
+		return retry
 	}
 	if dm.Regions[current] != nil && slices.Contains(candidates, current) {
 		return current
@@ -738,7 +748,7 @@ func (c *Conn) runDerpReader(ctx context.Context, regionID int, dc *derphttp.Cli
 				c.ReSTUN("derp-recv-error")
 			}
 			if quotaDial && c.relayUnavailable(regionID) {
-				c.relayQuota.Wait(ctx, regionID)
+				dc.WaitForRelayQuota(ctx, regionID)
 				if ctx.Err() != nil {
 					return
 				}

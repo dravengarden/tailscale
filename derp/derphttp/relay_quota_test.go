@@ -13,6 +13,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/sagernet/tailscale/tailcfg"
 )
 
 func TestRelayQuotaClock(t *testing.T) {
@@ -129,6 +131,31 @@ func TestRelayQuotaResetFloor(t *testing.T) {
 			time.Sleep(d)
 			q.Blocked(1)
 			q.Connected(1)
+		}
+	})
+}
+
+func TestRelayQuotaHomeGrace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		defer HookWebSocketRegionPolicy.SetForTest(func(int, *tailcfg.DERPNode, string) (string, bool) { return "ws://relay.test/ws", true })()
+		reg := &tailcfg.DERPRegion{RegionID: 17}
+		for _, suspend := range []bool{false, true} {
+			var q RelayQuota
+			q.refuse(17, time.Hour)
+			q.Reset()
+			d, _ := q.remaining(17)
+			if suspend {
+				q.wallNow = func() time.Time { return time.Now().Add(d).Round(0) }
+			} else {
+				time.Sleep(d)
+			}
+			if q.Blocked(17) || !q.Unavailable(reg) {
+				t.Fatal("expected grace after shortened deadline")
+			}
+			time.Sleep(time.Minute)
+			if q.Unavailable(reg) {
+				t.Fatal("expired grace still suppressed home")
+			}
 		}
 	})
 }
