@@ -84,11 +84,11 @@ func TestRelayQuotaStandbyAndReset(t *testing.T) {
 
 func quotaReader(t *testing.T, canary bool) *Conn {
 	t.Helper()
-	c, _ := quotaReaderClient(t, canary, new(atomic.Bool))
+	c, _, _ := quotaReaderClient(t, canary, new(atomic.Bool))
 	return c
 }
 
-func quotaReaderClient(t *testing.T, canary bool, legacy *atomic.Bool) (*Conn, *derphttp.Client) {
+func quotaReaderClient(t *testing.T, canary bool, legacy *atomic.Bool) (*Conn, *derphttp.Client, *derpserver.Server) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if canary {
@@ -121,8 +121,8 @@ func quotaReaderClient(t *testing.T, canary bool, legacy *atomic.Bool) (*Conn, *
 	t.Cleanup(client.Close)
 	c.homeDERPChangedPub = eventbus.Publish[HomeDERPChanged](client)
 	dm := &tailcfg.DERPMap{Regions: map[int]*tailcfg.DERPRegion{17: {RegionID: 17}, 18: {RegionID: 18}, 19: {RegionID: 19, NoMeasureNoHome: true}}}
+	server := derpserver.New(key.NewNode(), t.Logf)
 	{
-		server := derpserver.New(key.NewNode(), t.Logf)
 		t.Cleanup(func() { server.Close() })
 		legacyServer := httptest.NewTLSServer(derpserver.Handler(server))
 		t.Cleanup(legacyServer.Close)
@@ -144,7 +144,7 @@ func quotaReaderClient(t *testing.T, canary bool, legacy *atomic.Bool) (*Conn, *
 			t.Fatal("no refusal")
 		}
 	}
-	return c, dc
+	return c, dc, server
 }
 
 func TestRelayQuotaCanaryClose(t *testing.T) {
@@ -239,7 +239,7 @@ func TestRelayQuotaPinnedHome(t *testing.T) {
 
 func TestRelayQuotaLateLegacyWriter(t *testing.T) {
 	var legacy atomic.Bool
-	c, dc := quotaReaderClient(t, false, &legacy)
+	c, dc, server := quotaReaderClient(t, false, &legacy)
 	// Allow the reader to enter its long wait before changing policy.
 	time.Sleep(50 * time.Millisecond)
 	legacy.Store(true)
@@ -254,6 +254,29 @@ func TestRelayQuotaLateLegacyWriter(t *testing.T) {
 	legacy.Store(false)
 	if c.relayUnavailable(17) || !c.relayQuota.Blocked(17) {
 		t.Fatal("legacy server info must restore routing without lifting the upgrade limit")
+	}
+	if err := server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(2 * time.Second); !c.relayUnavailable(17); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("blocked upgrade left the dead legacy region available")
+		}
+	}
+	if got := c.quotaHome(17); got != 18 {
+		t.Fatalf("home = %d, want 18", got)
+	}
+	// A blocked dial requests one endpoint update. A reader stuck on
+	// normal backoff would request another within the next 60 ms.
+	time.Sleep(50 * time.Millisecond)
+	c.mu.Lock()
+	c.wantEndpointsUpdate = ""
+	c.mu.Unlock()
+	time.Sleep(250 * time.Millisecond)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.wantEndpointsUpdate != "" {
+		t.Fatalf("reader retried during quota wait: %s", c.wantEndpointsUpdate)
 	}
 }
 

@@ -178,6 +178,12 @@ func notifyQuotaShed(regionID int, retryAfter time.Duration) {
 
 func (q *RelayQuota) dialStormbirdWebsocket(ctx context.Context, regionID int, wsURL string) (net.Conn, error) {
 	if q.Blocked(regionID) {
+		// A legacy connection may have ended during the upgrade cooldown.
+		q.mu.Lock()
+		r := q.regions[regionID]
+		r.endConnection()
+		q.regions[regionID] = r
+		q.mu.Unlock()
 		return nil, ErrRelayQuota
 	}
 	options, err := stormbirdWebsocketOptions(ctx, regionID, wsURL)

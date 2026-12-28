@@ -159,3 +159,28 @@ func TestRelayQuotaHomeGrace(t *testing.T) {
 		}
 	})
 }
+
+func TestRelayQuotaBlockedLegacyRedial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, healthy := range []bool{false, true} {
+			var q RelayQuota
+			q.refuse(17, time.Hour)
+			q.Connected(17)
+			if healthy {
+				time.Sleep(time.Minute)
+			}
+			if _, err := q.dialStormbirdWebsocket(t.Context(), 17, "ws://relay.test/ws"); err != ErrRelayQuota {
+				t.Fatalf("blocked dial returned %v", err)
+			}
+			q.Wait(t.Context(), 17)
+			q.refuse(17, time.Second)
+			want := 2 * time.Minute
+			if healthy {
+				want = time.Minute
+			}
+			if got := q.regions[17].minimum; got != want {
+				t.Fatalf("healthy=%t: retry minimum = %v, want %v", healthy, got, want)
+			}
+		}
+	})
+}

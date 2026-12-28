@@ -118,6 +118,15 @@ func (q *RelayQuota) Connected(id int) {
 	}
 }
 
+// Only a full minute of connectivity resets the retry minimum.
+// Time spent waiting for a blocked redial does not count.
+func (r *quotaDeadline) endConnection() {
+	if !r.healthySince.IsZero() && time.Since(r.healthySince) >= time.Minute {
+		r.minimum = 0
+	}
+	r.healthySince = time.Time{}
+}
+
 func (q *RelayQuota) refuse(id int, delay time.Duration) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -125,11 +134,7 @@ func (q *RelayQuota) refuse(id int, delay time.Duration) {
 		q.regions = make(map[int]quotaDeadline)
 	}
 	r := q.regions[id]
-	// An upgrade followed by an immediate quota close is another refusal.
-	if !r.healthySince.IsZero() && time.Since(r.healthySince) >= time.Minute {
-		r.minimum = 0
-	}
-	r.healthySince = time.Time{}
+	r.endConnection()
 	r.minimum = min(12*time.Minute, max(time.Minute, 2*r.minimum))
 	limit := 12*time.Minute + rand.N(3*time.Minute)
 	floor := min(limit, r.minimum+rand.N(r.minimum/10))
