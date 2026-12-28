@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/sagernet/tailscale/control/controlknobs"
+	"github.com/sagernet/tailscale/derp/derphttp"
 	"github.com/sagernet/tailscale/disco"
 	"github.com/sagernet/tailscale/envknob"
 	"github.com/sagernet/tailscale/feature/buildfeatures"
@@ -391,10 +392,11 @@ type Conn struct {
 	everHadKey         bool            // whether we ever had a non-zero private key
 	lastWSHomeChange   time.Time
 	wsHomeRetry        *time.Timer
-	wsHomePending      bool               // suppressed move awaiting a live netcheck after the hold
-	myDerp             int                // nearest DERP region ID; 0 means none/unknown
-	homeless           bool               // if true, don't try to find & stay conneted to a DERP home (myDerp will stay 0)
-	derpStarted        chan struct{}      // closed on first connection to DERP; for tests & cleaner Close
+	wsHomePending      bool          // suppressed move awaiting a live netcheck after the hold
+	myDerp             int           // nearest DERP region ID; 0 means none/unknown
+	homeless           bool          // if true, don't try to find & stay conneted to a DERP home (myDerp will stay 0)
+	derpStarted        chan struct{} // closed on first connection to DERP; for tests & cleaner Close
+	relayQuota         derphttp.RelayQuota
 	activeDerp         map[int]activeDerp // DERP regionID -> connection to a node in that region
 	prevDerp           map[int]*syncs.WaitGroupChan
 
@@ -2922,6 +2924,7 @@ func (c *Conn) SetNetworkUp(up bool) {
 
 	c.logf("magicsock: SetNetworkUp(%v)", up)
 	c.networkUp.Store(up)
+	c.relayQuota.Reset()
 
 	if up {
 		c.startDerpHomeConnectLocked()
@@ -4077,6 +4080,7 @@ func (c *Conn) rebind(curPortFate currentPortFate) error {
 // Rebind closes and re-binds the UDP sockets and resets the DERP connection.
 // It should be followed by a call to ReSTUN.
 func (c *Conn) Rebind() {
+	c.relayQuota.Reset()
 	metricRebindCalls.Add(1)
 	if err := c.rebind(keepCurrentPort); err != nil {
 		c.logf("%v", err)

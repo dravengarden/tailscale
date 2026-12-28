@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+//go:build !js
+
+package derphttp
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func TestRelayQuotaClock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var q RelayQuota
+		for _, raw := range []string{"", "-1", "+1", "0", "86401", "18446744073709551615", "invalid", time.Now().Add(25 * time.Hour).UTC().Format(http.TimeFormat)} {
+			if d := parseRetryAfterHeader(http.Header{"Retry-After": {raw}}); d != 0 {
+				t.Fatalf("%q: %v", raw, d)
+			}
+		}
+		for _, raw := range []string{time.Now().Add(30 * time.Second).UTC().Format(http.TimeFormat), "30"} {
+			delay := parseRetryAfterHeader(http.Header{"Retry-After": {raw}})
+			q.refuse(1, delay)
+			start := time.Now()
+			if q.Wait(t.Context(), 2) || !q.Wait(t.Context(), 1) {
+				t.Fatal("wrong region")
+			}
+			if d := time.Since(start); d < 30*time.Second || d > 33*time.Second {
+				t.Fatal(d)
+			}
+			q.Reset()
+		}
+		var attempts int
+		for start := time.Now(); time.Since(start) < time.Hour; time.Sleep(5 * time.Second) {
+			if d, _ := q.remaining(1); d > 0 {
+				continue
+			}
+			attempts++
+			q.refuse(1, 24*time.Hour)
+			if d, _ := q.remaining(1); d < 12*time.Minute || d > 15*time.Minute {
+				t.Fatal(d)
+			}
+		}
+		if attempts < 4 || attempts > 5 {
+			t.Fatalf("got %d upgrades during first hour", attempts)
+		}
+		for _, reset := range []bool{true, false} {
+			q.refuse(1, time.Hour)
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan bool, 1)
+			go func() { done <- q.Wait(ctx, 1) }()
+			synctest.Wait()
+			start := time.Now()
+			if reset {
+				q.Reset()
+			} else {
+				cancel()
+			}
+			if !<-done || time.Since(start) != 0 {
+				t.Fatal("wait did not wake immediately")
+			}
+			cancel()
+		}
+	})
+}
+
+func TestRelayQuotaUpgrade(t *testing.T) {
+	for _, status := range []int{429, 401, 503} {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Retry-After", "1800")
+			w.WriteHeader(status)
+		}))
+		var q RelayQuota
+		for _, id := range []int{1, 1, 2} {
+			if _, err := q.dialStormbirdWebsocket(t.Context(), id, "ws"+strings.TrimPrefix(srv.URL, "http")); err == nil {
+				t.Fatal("unexpected upgrade")
+			}
+		}
+		srv.Close()
+		want := 3
+		if status == 429 {
+			want = 2
+		}
+		if int(calls.Load()) != want {
+			t.Fatalf("HTTP %d: %d requests, want %d", status, calls.Load(), want)
+		}
+	}
+}

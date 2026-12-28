@@ -55,6 +55,10 @@ import (
 // Send/Recv will completely re-establish the connection (unless Close
 // has been called).
 type Client struct {
+	// RelayQuota optionally shares retry deadlines across clients of one engine.
+	RelayQuota *RelayQuota
+	localQuota RelayQuota
+
 	TLSConfig     *tls.Config        // optional; nil means default
 	HealthTracker *health.Tracker    // optional; used if non-nil only
 	DNSCache      *dnscache.Resolver // optional; nil means no caching
@@ -406,7 +410,11 @@ func (c *Client) connect(ctx context.Context, caller string) (client *derp.Clien
 		if err := checkURLDialPolicy(policyURL); err != nil {
 			return nil, 0, err
 		}
-		conn, err := dialStormbirdWebsocket(ctx, sbRegionID, sbWSURL)
+		quota := c.RelayQuota
+		if quota == nil {
+			quota = &c.localQuota
+		}
+		conn, err := quota.dialStormbirdWebsocket(ctx, sbRegionID, sbWSURL)
 		if err != nil {
 			c.logf("%s: stormbird websocket to %v error: %v", caller, sbWSURL, err)
 			return nil, 0, err

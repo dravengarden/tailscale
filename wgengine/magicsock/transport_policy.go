@@ -140,13 +140,23 @@ func (c *Conn) selectPeerDERP(peer key.NodePublic, region int) (int, bool) {
 			return region, true
 		}
 	}
-	if slices.Contains(p.DERPRegions, region) {
-		return region, true
-	}
 	if len(p.DERPRegions) == 0 {
 		return 0, false
 	}
-	return p.DERPRegions[0], true
+	if !slices.Contains(p.DERPRegions, region) {
+		region = p.DERPRegions[0]
+	}
+	// The peer's home announcement can lag failover. Use only an
+	// authenticated standby already allowed for this pair.
+	if c.relayQuota.Blocked(region) {
+		for _, alt := range p.DERPRegions {
+			if alt != region && !c.relayQuota.Blocked(alt) && c.health.DERPRegionConnected(alt) {
+				return alt, true
+			}
+		}
+		return 0, false
+	}
+	return region, true
 }
 
 func (c *Conn) permitsPeerDERP(peer key.NodePublic, region int) bool {

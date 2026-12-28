@@ -107,7 +107,8 @@ func TestStormbirdWebSocketKeepaliveAuthAnd4029Shed(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, err := dialStormbirdWebsocket(ctx, 901, target)
+	quota := new(RelayQuota)
+	conn, err := quota.dialStormbirdWebsocket(ctx, 901, target)
 	if err != nil {
 		t.Fatalf("dialStormbirdWebsocket: %v", err)
 	}
@@ -161,6 +162,9 @@ func TestStormbirdWebSocketKeepaliveAuthAnd4029Shed(t *testing.T) {
 		}
 		t.Fatalf("unexpected non-keepalive payload after 4029 close: %x", buf[:n])
 	}
+	if d, _ := quota.remaining(901); d < 11*time.Minute || d > 15*time.Minute {
+		t.Fatalf("close delay %v", d)
+	}
 	if got := shedRegion.Load(); got != 901 {
 		t.Fatalf("HookQuotaShed4029 recorded region %d, want 901", got)
 	}
@@ -194,7 +198,7 @@ func TestStormbirdWebSocketHTTP429TriggersRetryAfterShedAndShortReadKeepAlive(t 
 	defer srv429.Close()
 
 	ws429 := "ws" + strings.TrimPrefix(srv429.URL, "http") + "/v1/derp/901/ws"
-	if _, err := dialStormbirdWebsocket(context.Background(), 901, ws429); err == nil {
+	if _, err := new(RelayQuota).dialStormbirdWebsocket(context.Background(), 901, ws429); err == nil {
 		t.Fatalf("expected error on HTTP 429 upgrade")
 	}
 	if gotRegion.Load() != 901 || time.Duration(gotRetry.Load()) != time.Hour {
@@ -223,7 +227,7 @@ func TestStormbirdWebSocketHTTP429TriggersRetryAfterShedAndShortReadKeepAlive(t 
 	defer srvKA.Close()
 
 	wsKA := "ws" + strings.TrimPrefix(srvKA.URL, "http") + "/v1/derp/901/ws"
-	conn, err := dialStormbirdWebsocket(context.Background(), 901, wsKA)
+	conn, err := new(RelayQuota).dialStormbirdWebsocket(context.Background(), 901, wsKA)
 	if err != nil {
 		t.Fatalf("dialStormbirdWebsocket: %v", err)
 	}
@@ -275,7 +279,7 @@ func TestStormbirdWebSocketKeepaliveTimeout(t *testing.T) {
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/derp/901/ws"
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	conn, err := dialStormbirdWebsocket(ctx, 901, wsURL)
+	conn, err := new(RelayQuota).dialStormbirdWebsocket(ctx, 901, wsURL)
 	if err != nil {
 		t.Fatalf("dialStormbirdWebsocket: %v", err)
 	}

@@ -138,10 +138,7 @@ func stormbirdWebsocketOptions(ctx context.Context, regionID int, wsURL string) 
 	return options, nil
 }
 
-const (
-	minQuotaShedRetryAfter = 60 * time.Second
-	maxQuotaShedRetryAfter = 24 * time.Hour
-)
+const maxQuotaShedRetryAfter = 24 * time.Hour
 
 // synthFrameKeepAlive is the 5-byte DERP wire encoding of FrameKeepAlive
 // (FrameType 0x06, 0-byte payload). Synthesized at frame boundaries upon
@@ -158,19 +155,13 @@ func parseRetryAfterHeader(h http.Header) time.Duration {
 		return 0
 	}
 	var d time.Duration
-	if secs, err := strconv.ParseInt(raw, 10, 64); err == nil && secs > 0 {
+	if secs, err := strconv.ParseUint(raw, 10, 32); err == nil {
 		d = time.Duration(secs) * time.Second
 	} else if t, err := http.ParseTime(raw); err == nil {
 		d = time.Until(t)
 	}
-	if d <= 0 {
+	if d <= 0 || d > maxQuotaShedRetryAfter {
 		return 0
-	}
-	if d < minQuotaShedRetryAfter {
-		return minQuotaShedRetryAfter
-	}
-	if d > maxQuotaShedRetryAfter {
-		return maxQuotaShedRetryAfter
 	}
 	return d
 }
@@ -185,7 +176,10 @@ func notifyQuotaShed(regionID int, retryAfter time.Duration) {
 	}
 }
 
-func dialStormbirdWebsocket(ctx context.Context, regionID int, wsURL string) (net.Conn, error) {
+func (q *RelayQuota) dialStormbirdWebsocket(ctx context.Context, regionID int, wsURL string) (net.Conn, error) {
+	if q.Blocked(regionID) {
+		return nil, errors.New("relay quota cooldown")
+	}
 	options, err := stormbirdWebsocketOptions(ctx, regionID, wsURL)
 	if err != nil {
 		return nil, err
@@ -193,7 +187,11 @@ func dialStormbirdWebsocket(ctx context.Context, regionID int, wsURL string) (ne
 	c, resp, err := websocket.Dial(ctx, wsURL, options)
 	if err != nil {
 		if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
-			notifyQuotaShed(regionID, parseRetryAfterHeader(resp.Header))
+			delay := parseRetryAfterHeader(resp.Header)
+			if delay > 0 {
+				q.refuse(regionID, delay)
+			}
+			notifyQuotaShed(regionID, delay)
 		}
 		return nil, err
 	}
@@ -201,7 +199,7 @@ func dialStormbirdWebsocket(ctx context.Context, regionID int, wsURL string) (ne
 	c.SetReadLimit(128 * 1024)
 	interval := time.Duration(WebSocketKeepaliveInterval.Load())
 	timeout := time.Duration(WebSocketKeepaliveTimeout.Load())
-	return newDerpWSConn(c, regionID, wsURL, interval, timeout), nil
+	return q.newDerpWSConn(c, regionID, wsURL, interval, timeout), nil
 }
 
 // derpWSConn adapts a *websocket.Conn to net.Conn for Tailscale DERP framing while:
@@ -211,6 +209,7 @@ func dialStormbirdWebsocket(ctx context.Context, regionID int, wsURL string) (ne
 //     StatusUnsupportedData.
 //  3. Detecting WebSocket close code 4029 and notifying HookQuotaShed4029.
 type derpWSConn struct {
+	quota    *RelayQuota
 	c        *websocket.Conn
 	regionID int
 	remote   wsNetAddr
@@ -237,9 +236,10 @@ type wsNetAddr string
 func (a wsNetAddr) Network() string { return "websocket" }
 func (a wsNetAddr) String() string  { return string(a) }
 
-func newDerpWSConn(c *websocket.Conn, regionID int, remote string, keepalive, timeout time.Duration) *derpWSConn {
+func (q *RelayQuota) newDerpWSConn(c *websocket.Conn, regionID int, remote string, keepalive, timeout time.Duration) *derpWSConn {
 	ctx, cancel := context.WithCancel(context.Background())
 	nc := &derpWSConn{
+		quota:    q,
 		c:        c,
 		regionID: regionID,
 		remote:   wsNetAddr(remote),
@@ -307,6 +307,7 @@ func (nc *derpWSConn) maybeNotifyQuotaShed(err error) {
 		return
 	}
 	if websocket.CloseStatus(err) == WSCloseQuotaShed && nc.shedNotified.CompareAndSwap(false, true) {
+		nc.quota.refuse(nc.regionID, 15*time.Minute)
 		notifyQuotaShed(nc.regionID, 0)
 	}
 }

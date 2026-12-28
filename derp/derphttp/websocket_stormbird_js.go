@@ -18,6 +18,6 @@ func resolveStormbirdWebSocket(_ *tailcfg.DERPRegion, _ *url.URL, _ func(*tailcf
 	return 0, "", false
 }
 
-func dialStormbirdWebsocket(_ context.Context, _ int, _ string) (net.Conn, error) {
+func (*RelayQuota) dialStormbirdWebsocket(_ context.Context, _ int, _ string) (net.Conn, error) {
 	return nil, errors.New("stormbird native websocket disabled on js")
 }

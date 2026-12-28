@@ -472,6 +472,7 @@ func (c *Conn) derpWriteChanForRegion(regionID int, peer key.NodePublic) chan de
 		}
 		return derpMap.Regions[regionID]
 	})
+	dc.RelayQuota = &c.relayQuota
 	dc.HealthTracker = c.health
 	dc.AppName = c.derpAppName
 	if c.extraRootCAs != nil {
@@ -641,6 +642,13 @@ func (c *Conn) runDerpReader(ctx context.Context, regionID int, dc *derphttp.Cli
 			}
 
 			c.logf("magicsock: [%p] derp.Recv(derp-%d): %v", dc, regionID, err)
+
+			if c.relayQuota.Wait(ctx, regionID) {
+				if ctx.Err() != nil {
+					return
+				}
+				continue
+			}
 
 			// If our DERP connection broke, it might be because our network
 			// conditions changed. Start that check.
@@ -927,6 +935,7 @@ func (c *Conn) setDERPMap(dm *tailcfg.DERPMap, doReStun bool) {
 	}
 
 	c.derpMapAtomic.Store(dm)
+	c.relayQuota.Reset()
 	old := c.derpMap
 	c.derpMap = dm
 	if dm == nil {
