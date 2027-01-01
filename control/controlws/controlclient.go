@@ -89,6 +89,7 @@ type ControlClientConfig struct {
 }
 
 type controlServerMsg struct {
+	RetryAfter int             `json:"retry_after_secs,omitempty"`
 	Type       string          `json:"type"`
 	Envelope   *SignedEnvelope `json:"envelope,omitempty"`
 	Delegation *SignedEnvelope `json:"delegation,omitempty"`
@@ -146,6 +147,7 @@ type ControlClient struct {
 	machinePub         key.MachinePublic
 	selfHomeDERP       int
 	selfEndpoints      []netip.AddrPort
+	publication        runtimePublication
 	lastPublished      publishedRuntimeSnapshot
 	verifiedPeers      map[string]*VerifiedPeerRuntime
 	peerCertChanged    bool
@@ -507,6 +509,15 @@ func (c *ControlClient) runLoop() {
 			}
 			continue
 		}
+		c.publication.mu.Lock()
+		wait := time.Until(c.publication.allowed())
+		c.publication.mu.Unlock()
+		if wait > 0 {
+			if !c.sleepBackoffWithLkgCheck(wait, false) {
+				return
+			}
+			continue
+		}
 		sessionStart := time.Now()
 		healthy, err := c.runOneSession()
 		if c.ctx.Err() != nil {
@@ -703,6 +714,20 @@ func (c *ControlClient) runOneSession() (bool, error) {
 	defer sessCancel()
 
 	var sessionHealthy atomic.Bool
+	retry := time.NewTimer(time.Hour)
+	retry.Stop()
+	c.publication.mu.Lock()
+	c.publication.timer = retry
+	c.publication.pending = nil
+	c.publication.savedSignature = ""
+	c.publication.lastSeen = 0
+	c.publication.mu.Unlock()
+	defer func() {
+		c.publication.mu.Lock()
+		retry.Stop()
+		c.publication.timer = nil
+		c.publication.mu.Unlock()
+	}()
 
 	// Publish our current signed EphemeralKeyCert & endpoints immediately.
 	// Fail the session if initial key publication/persistence fails so runLoop
@@ -749,6 +774,12 @@ func (c *ControlClient) runOneSession() (bool, error) {
 			select {
 			case <-sessCtx.Done():
 				return
+			case <-retry.C:
+				if err := c.retryRuntime(sessCtx, conn); err != nil {
+					writeErrCh <- err
+					sessCancel()
+					return
+				}
 			case <-pongCh:
 				if !livenessTimer.Stop() {
 					select {
@@ -814,6 +845,11 @@ func (c *ControlClient) runOneSession() (bool, error) {
 	for {
 		msgType, data, err := conn.Read(sessCtx)
 		if err != nil {
+			// Violations are counted per device across connections. A new
+			// socket alone will not clear a persistent rejection.
+			if websocket.CloseStatus(err) == 4008 {
+				c.publication.refuse(5 * time.Minute)
+			}
 			if websocket.CloseStatus(err) == ControlCloseRevoked {
 				c.handleRevoked()
 				return false, ErrControlRevoked
@@ -981,6 +1017,19 @@ func (c *ControlClient) maybeSendMaintenance(ctx context.Context, conn *websocke
 }
 
 func (c *ControlClient) sendRuntimeUpdate(ctx context.Context, conn *websocket.Conn, force bool) error {
+	c.publication.mu.Lock()
+	defer c.publication.mu.Unlock()
+	return c.publishLocked(ctx, conn, force, false)
+}
+
+func (c *ControlClient) publishLocked(ctx context.Context, conn *websocket.Conn, force, retry bool) error {
+	p := &c.publication
+	c.mu.Lock()
+	active := c.activeConn == conn && !c.closed && !c.paused
+	c.mu.Unlock()
+	if !active || p.timer == nil {
+		return context.Canceled
+	}
 	_, cert := c.cfg.Edge.Credentials()
 	if cert == nil {
 		return errors.New("controlws: missing parsed DeviceCert")
@@ -991,47 +1040,50 @@ func (c *ControlClient) sendRuntimeUpdate(ctx context.Context, conn *websocket.C
 	discoPub := c.discoPub
 	homeDERP := c.selfHomeDERP
 	selfEps := append([]netip.AddrPort(nil), c.selfEndpoints...)
-	if !force && c.lastPublished.valid &&
+	same := c.lastPublished.valid &&
 		c.lastPublished.nodePub == nodePub &&
 		c.lastPublished.discoPub == discoPub &&
 		c.lastPublished.homeDERP == homeDERP &&
-		slices.Equal(c.lastPublished.endpoints, selfEps) {
-		c.mu.Unlock()
+		slices.Equal(c.lastPublished.endpoints, selfEps)
+	c.mu.Unlock()
+	if !force && same {
 		return nil
 	}
-	c.mu.Unlock()
 
-	eps := make([]string, 0, len(selfEps))
-	for _, ap := range selfEps {
-		eps = append(eps, ap.String())
+	if at := p.allowed(); time.Now().Before(at) {
+		p.deferred = true
+		p.schedule(at)
+		return nil
 	}
+	// An identical retry can reuse the durable sequence. A change racing
+	// the timer must publish the current state, even before debounce fires.
+	rt := p.pending
+	if !retry || !same || rt == nil {
+		eps := make([]string, 0, len(selfEps))
+		for _, ap := range selfEps {
+			eps = append(eps, ap.String())
+		}
 
-	nowMs := uint64(c.now().UnixMilli())
-	keyCert, err := c.signRuntime(cert, nodePub, discoPub, nowMs, true)
-	if err != nil {
-		return err
+		nowMs := uint64(c.now().UnixMilli())
+		keyCert, err := c.signRuntime(cert, nodePub, discoPub, nowMs, true)
+		if err != nil {
+			return err
+		}
+		rt = &NodeRuntime{StableID: cert.StableID, Endpoints: eps, HomeDERP: uint16(homeDERP), EphemeralKeyCert: keyCert, LastSeenMs: nowMs}
 	}
-	msg := map[string]any{
-		"type": "runtime_update",
-		"runtime": NodeRuntime{
-			StableID:         cert.StableID,
-			Endpoints:        eps,
-			HomeDERP:         uint16(homeDERP),
-			EphemeralKeyCert: keyCert,
-			LastSeenMs:       nowMs,
-		},
-	}
+	msg := controlServerMsg{Type: "runtime_update", Runtime: rt}
 	if err := c.sendControlTextJSON(ctx, conn, msg); err != nil {
 		return err
 	}
 	c.mu.Lock()
+	p.published(rt, time.Now())
 	c.lastPublished = publishedRuntimeSnapshot{
 		valid:     true,
 		nodePub:   nodePub,
 		discoPub:  discoPub,
 		homeDERP:  homeDERP,
 		endpoints: selfEps,
-		sentAtMs:  nowMs,
+		sentAtMs:  rt.LastSeenMs,
 	}
 	c.mu.Unlock()
 	return nil
@@ -1059,6 +1111,13 @@ func (c *ControlClient) handleServerMessageLocked(data []byte) bool {
 	if err := json.Unmarshal(data, &msg); err != nil {
 		c.logf("controlws: ignoring malformed server message: %v", err)
 		return false
+	}
+	if msg.Type == "runtime_refused" {
+		// Refusals carry no sequence. Respect the delay across replacements.
+		c.publication.refuse(time.Duration(min(max(msg.RetryAfter, 1), 86400)) * time.Second)
+	}
+	if msg.Type == "runtime_update" || msg.Type == "runtime_snapshot" {
+		c.publication.observe(msg)
 	}
 	now := c.now()
 	switch msg.Type {
