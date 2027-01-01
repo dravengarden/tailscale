@@ -138,6 +138,7 @@ type ControlClient struct {
 	lkgFailedClosed    bool
 	healthConnected    bool
 	sessionReady       bool
+	sessionPublished   bool // first runtime written on activeConn
 	sessionBelowFloor  bool // Worker projection refused; scoped to activeConn
 	awaitingSnapshot   bool // survives reconnect until the new initial list is processed
 	activeConn         *websocket.Conn
@@ -429,7 +430,7 @@ func (c *ControlClient) syncHealthLocked(pong bool) {
 }
 
 func (c *ControlClient) connectedLocked() bool {
-	return !c.paused && c.activeConn != nil && c.sessionReady && !c.awaitingSnapshot && !c.revoked && !c.closed && !c.lkgFailedClosed && c.lastNetMap != nil
+	return !c.paused && c.activeConn != nil && c.sessionReady && c.sessionPublished && !c.awaitingSnapshot && !c.revoked && !c.closed && !c.lkgFailedClosed && c.lastNetMap != nil
 }
 
 // LastNetMap returns the most recently verified and built `*netmap.NetworkMap`.
@@ -446,8 +447,11 @@ func (c *ControlClient) NodePublic() key.NodePublic {
 	return c.nodePriv.Public()
 }
 
+// ErrRuntimeDeferred means publication is scheduled but has not been written.
+var ErrRuntimeDeferred = errors.New("controlws: runtime publication deferred")
+
 // SendRuntimeUpdateNow signs and transmits a fresh `runtime_update` over the
-// active control WebSocket (if connected).
+// active control WebSocket. ErrRuntimeDeferred leaves the update scheduled.
 func (c *ControlClient) SendRuntimeUpdateNow(ctx context.Context) error {
 	c.mu.Lock()
 	conn := c.activeConn
@@ -455,7 +459,9 @@ func (c *ControlClient) SendRuntimeUpdateNow(ctx context.Context) error {
 	if conn == nil {
 		return errors.New("controlws: not connected")
 	}
-	return c.sendRuntimeUpdate(ctx, conn, true)
+	c.publication.mu.Lock()
+	defer c.publication.mu.Unlock()
+	return c.publishLocked(ctx, conn, true, false)
 }
 
 func (c *ControlClient) signalRuntimeUpdate() {
@@ -509,15 +515,6 @@ func (c *ControlClient) runLoop() {
 			}
 			continue
 		}
-		c.publication.mu.Lock()
-		wait := time.Until(c.publication.allowed())
-		c.publication.mu.Unlock()
-		if wait > 0 {
-			if !c.sleepBackoffWithLkgCheck(wait, false) {
-				return
-			}
-			continue
-		}
 		sessionStart := time.Now()
 		healthy, err := c.runOneSession()
 		if c.ctx.Err() != nil {
@@ -531,6 +528,11 @@ func (c *ControlClient) runLoop() {
 			authBackoff = c.unauthorizedMinBackoff
 		}
 		waitFor := backoff
+		// Violations survive reconnects. Ordinary publication refusals
+		// must never prevent the client from receiving control messages.
+		if websocket.CloseStatus(err) == 4008 {
+			waitFor = max(waitFor, 5*time.Minute)
+		}
 		if errors.Is(err, errRefreshWorkerPeers) {
 			// Adoption is broadcast to the whole fleet at once.
 			waitFor += rand.N(backoff)
@@ -688,6 +690,7 @@ func (c *ControlClient) runOneSession() (bool, error) {
 		return false, nil
 	}
 	c.activeConn = conn
+	c.sessionPublished = false
 	c.sessionReady = false
 	c.sessionBelowFloor = false
 	c.syncHealthLocked(false)
@@ -719,8 +722,7 @@ func (c *ControlClient) runOneSession() (bool, error) {
 	c.publication.mu.Lock()
 	c.publication.timer = retry
 	c.publication.pending = nil
-	c.publication.savedSignature = ""
-	c.publication.lastSeen = 0
+	c.publication.deferred = false
 	c.publication.mu.Unlock()
 	defer func() {
 		c.publication.mu.Lock()
@@ -729,9 +731,8 @@ func (c *ControlClient) runOneSession() (bool, error) {
 		c.publication.mu.Unlock()
 	}()
 
-	// Publish our current signed EphemeralKeyCert & endpoints immediately.
-	// Fail the session if initial key publication/persistence fails so runLoop
-	// retries and Connected() never reports healthy before publishing self keys.
+	// A deferred publication must not block incoming projections or peers.
+	// sessionReady gates reads; sessionPublished separately gates health.
 	if err := c.sendRuntimeUpdate(sessCtx, conn, true); err != nil {
 		return false, fmt.Errorf("initial runtime_update: %w", err)
 	}
@@ -845,10 +846,8 @@ func (c *ControlClient) runOneSession() (bool, error) {
 	for {
 		msgType, data, err := conn.Read(sessCtx)
 		if err != nil {
-			// Violations are counted per device across connections. A new
-			// socket alone will not clear a persistent rejection.
 			if websocket.CloseStatus(err) == 4008 {
-				c.publication.refuse(5 * time.Minute)
+				return sessionHealthy.Load(), err
 			}
 			if websocket.CloseStatus(err) == ControlCloseRevoked {
 				c.handleRevoked()
@@ -1019,7 +1018,11 @@ func (c *ControlClient) maybeSendMaintenance(ctx context.Context, conn *websocke
 func (c *ControlClient) sendRuntimeUpdate(ctx context.Context, conn *websocket.Conn, force bool) error {
 	c.publication.mu.Lock()
 	defer c.publication.mu.Unlock()
-	return c.publishLocked(ctx, conn, force, false)
+	err := c.publishLocked(ctx, conn, force, false)
+	if err == ErrRuntimeDeferred {
+		return nil
+	}
+	return err
 }
 
 func (c *ControlClient) publishLocked(ctx context.Context, conn *websocket.Conn, force, retry bool) error {
@@ -1053,7 +1056,7 @@ func (c *ControlClient) publishLocked(ctx context.Context, conn *websocket.Conn,
 	if at := p.allowed(); time.Now().Before(at) {
 		p.deferred = true
 		p.schedule(at)
-		return nil
+		return ErrRuntimeDeferred
 	}
 	// An identical retry can reuse the durable sequence. A change racing
 	// the timer must publish the current state, even before debounce fires.
@@ -1077,6 +1080,10 @@ func (c *ControlClient) publishLocked(ctx context.Context, conn *websocket.Conn,
 	}
 	c.mu.Lock()
 	p.published(rt, time.Now())
+	if c.activeConn == conn && !c.sessionPublished {
+		c.sessionPublished = true
+		c.syncHealthLocked(false)
+	}
 	c.lastPublished = publishedRuntimeSnapshot{
 		valid:     true,
 		nodePub:   nodePub,
@@ -1116,8 +1123,8 @@ func (c *ControlClient) handleServerMessageLocked(data []byte) bool {
 		// Refusals carry no sequence. Respect the delay across replacements.
 		c.publication.refuse(time.Duration(min(max(msg.RetryAfter, 1), 86400)) * time.Second)
 	}
-	if msg.Type == "runtime_update" || msg.Type == "runtime_snapshot" {
-		c.publication.observe(msg)
+	if msg.Type == "runtime_update" {
+		c.publication.observe(msg.Runtime)
 	}
 	now := c.now()
 	switch msg.Type {

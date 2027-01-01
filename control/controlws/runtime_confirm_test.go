@@ -17,11 +17,18 @@ import (
 )
 
 func TestRuntimeConfirmation(t *testing.T) {
-	for _, scenario := range []string{"drop", "endpoints", "burst", "lost_echo", "replace", "rate", "reject", "reconnect", "close", "normal", "violation", "silent"} {
+	for _, scenario := range []string{"offline", "manual", "pressure", "renew", "refusals", "drop", "endpoints", "burst", "lost_echo", "replace", "rate", "reject", "reconnect", "close", "normal", "violation", "silent"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			f := newCacheFixture(t)
 			c := f.client(t)
+			if scenario == "offline" {
+				c = recoveryClient(t, f, RecoveryConfig{HawkID: "peer"})
+				c.awaitingSnapshot = true
+			}
+			connections := make(chan *websocket.Conn, 8)
+			pongs := make(chan struct{}, 16)
+			c.cfg.OnKeepalivePong = func() { pongs <- struct{}{} }
 			type frame struct {
 				ws  *websocket.Conn
 				msg controlServerMsg
@@ -37,6 +44,7 @@ func TestRuntimeConfirmation(t *testing.T) {
 					return
 				}
 				defer ws.CloseNow()
+				connections <- ws
 				for {
 					_, raw, err := ws.Read(r.Context())
 					if err != nil {
@@ -85,7 +93,113 @@ func TestRuntimeConfirmation(t *testing.T) {
 				}
 			}
 			first := next(3 * time.Second)
+			<-connections
+			// The pong is read after all preceding messages on this socket.
+			barrier := func(ws *websocket.Conn) {
+				t.Helper()
+				if err := ws.Write(t.Context(), websocket.MessageText, []byte("pong")); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case <-pongs:
+				case <-time.After(time.Second):
+					t.Fatal("reader stalled")
+				}
+			}
 			switch scenario {
+			case "offline", "manual":
+				send(first, map[string]any{"type": "runtime_refused", "code": "key_change_not_saved", "retry_after_secs": 3600})
+				barrier(first.ws)
+				if scenario == "manual" {
+					if err := c.SendRuntimeUpdateNow(t.Context()); err != ErrRuntimeDeferred {
+						t.Fatal("deferred publication reported success")
+					}
+					c.publication.mu.Lock()
+					scheduled := c.publication.deferred && time.Until(c.publication.due) > 59*time.Minute
+					c.publication.mu.Unlock()
+					if !scheduled {
+						t.Fatal("lost deferred publication")
+					}
+					return
+				}
+				first.ws.CloseNow()
+				var ws *websocket.Conn
+				select {
+				case ws = <-connections:
+				case <-time.After(3 * time.Second):
+					t.Fatal("publication refusal blocked reconnect")
+				}
+				socket := frame{ws: ws}
+				send(socket, authorityMessage(t, f))
+				send(socket, controlServerMsg{Type: "runtime_snapshot", Runtimes: []*NodeRuntime{first.msg.Runtime}})
+				send(socket, controlServerMsg{Type: "runtime_update", Runtime: &f.rt})
+				barrier(ws)
+				c.mu.Lock()
+				peer, waiting := c.verifiedPeers["peer"], c.awaitingSnapshot
+				c.mu.Unlock()
+				if peer == nil || waiting || c.Connected() {
+					t.Fatalf("peer present=%t awaiting snapshot=%t connected=%t", peer != nil, waiting, c.Connected())
+				}
+				quiet(100 * time.Millisecond)
+				ws.Close(ControlCloseRevoked, "revoked")
+				select {
+				case <-c.done:
+				case <-time.After(2 * time.Second):
+					t.Fatal("revocation ignored")
+				}
+				if !c.AuthCantContinue() {
+					t.Fatal("missing revocation")
+				}
+				return
+			case "refusals":
+				for range 3 {
+					send(first, map[string]any{"type": "runtime_refused", "code": "too_many_updates", "retry_after_secs": 1})
+					if next(19*time.Second).ws != first.ws {
+						t.Fatal("refusal counted as silence")
+					}
+				}
+				return
+			case "pressure", "renew":
+				send(first, first.msg)
+				barrier(first.ws)
+				if scenario == "pressure" {
+					c.SetNetInfo(&tailcfg.NetInfo{PreferredDERP: 1})
+					next(time.Second)
+					c.SetNetInfo(&tailcfg.NetInfo{PreferredDERP: 2})
+				} else if err := c.SendRuntimeUpdateNow(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				current := next(time.Second)
+				weak := *current.msg.Runtime
+				weak.EphemeralKeyCert = first.msg.Runtime.EphemeralKeyCert
+				weak.LastSeenMs++
+				for range 3 {
+					send(current, controlServerMsg{Type: "runtime_update", Runtime: &weak})
+					barrier(current.ws)
+					c.publication.mu.Lock()
+					slow := c.publication.pending != nil && time.Until(c.publication.due) > 4*time.Minute
+					if slow {
+						// Advance past the publication window along with the retry timer.
+						c.publication.sent = [5]time.Time{}
+						c.publication.schedule(time.Now())
+					}
+					c.publication.mu.Unlock()
+					if !slow {
+						t.Fatal("expected slow retry until certificate saved")
+					}
+					if retry := next(time.Second); retry.ws != current.ws || retry.msg.Runtime.EphemeralKeyCert.SignatureHex != current.msg.Runtime.EphemeralKeyCert.SignatureHex {
+						t.Fatal("reconnected or lost renewal")
+					}
+				}
+				send(current, current.msg)
+				barrier(current.ws)
+				c.publication.mu.Lock()
+				pending := c.publication.pending
+				c.publication.mu.Unlock()
+				if pending != nil {
+					t.Fatal("exact echo did not finish renewal")
+				}
+				return
 			case "normal":
 				send(first, first.msg)
 				quiet(5 * time.Second)
@@ -125,11 +239,16 @@ func TestRuntimeConfirmation(t *testing.T) {
 				quiet(5500 * time.Millisecond)
 			case "violation":
 				first.ws.Close(4008, "rate limited")
-				quiet(3 * time.Second)
+				select {
+				case <-connections:
+					t.Fatal("reconnected during violation cooldown")
+				case <-time.After(3 * time.Second):
+				}
 				return
 			case "reconnect":
 				first.ws.CloseNow()
 				old := first
+				old.msg.Runtime.HomeDERP++ // A different address cannot even be a weak echo.
 				first = next(3 * time.Second)
 				send(first, old.msg)
 			}
@@ -174,33 +293,5 @@ func TestRuntimeRetryBudget(t *testing.T) {
 	}
 	if len(retries) < 36 {
 		t.Fatal("lost slow retries")
-	}
-}
-
-func TestRuntimeSavedCertificate(t *testing.T) {
-	p := runtimePublication{timer: time.NewTimer(time.Hour)}
-	defer p.timer.Stop()
-	runtime := func(seq uint64) *NodeRuntime {
-		payload, _ := json.Marshal(EphemeralKeyCert{StableID: "self", KeySeq: seq})
-		return &NodeRuntime{StableID: "self", LastSeenMs: seq, EphemeralKeyCert: &SignedEnvelope{Payload: payload, SignatureHex: string(rune('a' + seq))}}
-	}
-	old, current := runtime(1), runtime(2)
-	p.published(current, time.Now())
-	p.observe(controlServerMsg{Type: "runtime_snapshot", Runtimes: []*NodeRuntime{old}})
-	p.observe(controlServerMsg{Type: "runtime_update", Runtime: old})
-	if p.pending == nil {
-		t.Fatal("stale echo confirmed newer update")
-	}
-	old.LastSeenMs++
-	p.observe(controlServerMsg{Type: "runtime_update", Runtime: old})
-	if p.pending != nil {
-		t.Fatal("ignored fresh address echo with saved keys")
-	}
-	p.published(runtime(3), time.Now())
-	p.published(runtime(4), time.Now())
-	old.LastSeenMs++
-	p.observe(controlServerMsg{Type: "runtime_update", Runtime: old})
-	if p.pending == nil {
-		t.Fatal("accepted ambiguous echo after replacement")
 	}
 }

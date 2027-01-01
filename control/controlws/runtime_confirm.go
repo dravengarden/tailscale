@@ -22,9 +22,7 @@ type runtimePublication struct {
 	timer                        *time.Timer
 	pending                      *NodeRuntime
 	deferred                     bool
-	overlap                      bool
-	lastSeen                     uint64
-	savedSignature               string
+	weak                         bool // addresses echoed with an older certificate
 	attempts                     int
 	due, refused, reconnectAfter time.Time
 	sent                         [5]time.Time
@@ -49,12 +47,13 @@ func (p *runtimePublication) published(rt *NodeRuntime, now time.Time) {
 	copy(p.sent[:], p.sent[1:])
 	p.sent[4] = now
 	if p.pending != rt {
-		p.overlap = p.pending != nil
+		p.weak = false
 	}
+	p.refused = time.Time{}
 	p.pending = rt
 	p.deferred = false
 	delay := 5 * time.Minute
-	if p.attempts < 3 {
+	if !p.weak && p.attempts < 3 {
 		delay = 4 * time.Second << p.attempts
 	}
 	p.schedule(now.Add(delay))
@@ -63,44 +62,40 @@ func (p *runtimePublication) published(rt *NodeRuntime, now time.Time) {
 func (p *runtimePublication) refuse(delay time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	// A refusal is a reply. Keep the hourly budget and any slow mode.
+	if p.attempts < 3 {
+		p.attempts = 0
+	}
 	if until := time.Now().Add(delay); until.After(p.refused) {
 		p.refused = until
 	}
 }
 
-func (p *runtimePublication) observe(msg controlServerMsg) {
+func (p *runtimePublication) observe(rt *NodeRuntime) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if msg.Type == "runtime_snapshot" {
-		// The initial snapshot predates our publication. It can identify
-		// a saved certificate but can never confirm a new address.
-		for _, rt := range msg.Runtimes {
-			if p.pending != nil && rt != nil && rt.StableID == p.pending.StableID && rt.EphemeralKeyCert != nil {
-				p.savedSignature = rt.EphemeralKeyCert.SignatureHex
-				p.lastSeen = rt.LastSeenMs
-			}
-		}
-		return
-	}
-	rt, want := msg.Runtime, p.pending
+	want := p.pending
 	if want == nil || rt == nil || rt.StableID != want.StableID || rt.HomeDERP != want.HomeDERP ||
 		!slices.Equal(rt.Endpoints, want.Endpoints) || rt.EphemeralKeyCert == nil {
 		return
 	}
 	if rt.EphemeralKeyCert.SignatureHex != want.EphemeralKeyCert.SignatureHex {
-		// Under write pressure the server forwards fresh addresses with a
-		// previously saved certificate. Only accept that weaker evidence on
-		// an ordered stream with no superseded publication in flight.
+		// The server can forward current addresses with saved keys.
+		// Keep renewing until it echoes the exact certificate. Even an
+		// ambiguous delayed echo can only slow down retries.
 		var a, b EphemeralKeyCert
-		if p.overlap || p.savedSignature == "" || rt.EphemeralKeyCert.SignatureHex != p.savedSignature || rt.LastSeenMs <= p.lastSeen ||
-			json.Unmarshal(rt.EphemeralKeyCert.Payload, &a) != nil ||
+		if json.Unmarshal(rt.EphemeralKeyCert.Payload, &a) != nil ||
 			json.Unmarshal(want.EphemeralKeyCert.Payload, &b) != nil || a.KeySeq >= b.KeySeq ||
 			a.StableID != b.StableID || a.Generation != b.Generation || a.NodeKeyHex != b.NodeKeyHex || a.DiscoKeyHex != b.DiscoKeyHex {
 			return
 		}
+		p.weak = true
+		p.attempts = 0
+		if !p.deferred {
+			p.schedule(p.sent[4].Add(5 * time.Minute))
+		}
+		return
 	}
-	p.savedSignature = rt.EphemeralKeyCert.SignatureHex
-	p.lastSeen = max(p.lastSeen, rt.LastSeenMs)
 	p.pending = nil
 	p.attempts = 0
 	if !p.deferred {
@@ -124,7 +119,7 @@ func (c *ControlClient) retryRuntime(ctx context.Context, conn *websocket.Conn) 
 		if !p.reserveRetry(now) {
 			return nil
 		}
-		if p.attempts == 3 && !now.Before(p.reconnectAfter) {
+		if p.attempts == 3 && p.refused.IsZero() && !now.Before(p.reconnectAfter) {
 			p.reconnectAfter = now.Add(time.Hour)
 			return errors.New("controlws: missing runtime echo")
 		}
@@ -141,6 +136,8 @@ func (p *runtimePublication) reserveRetry(now time.Time) bool {
 	}
 	copy(p.retries[:], p.retries[1:])
 	p.retries[3] = now
-	p.attempts++
+	if !p.weak && p.refused.IsZero() {
+		p.attempts++
+	}
 	return true
 }
