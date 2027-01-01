@@ -293,7 +293,6 @@ type relayWatch struct {
 	reading               bool // waiting on the network, not the packet consumer
 	written, acked        uint64
 	marks                 []uint64  // payload offsets of unanswered text pings
-	since                 time.Time // last time the FIFO went from empty to nonempty
 	pending               time.Time // first unanswered probe with a small backlog
 }
 
@@ -368,9 +367,6 @@ func (nc *derpWSConn) wrotePayload(n int) {
 func (w *relayWatch) markPing() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if len(w.marks) == 0 {
-		w.since = time.Now()
-	}
 	if len(w.marks) < maxMarks {
 		w.marks = append(w.marks, w.written)
 	}
@@ -380,7 +376,9 @@ func (w *relayWatch) markPing() bool {
 func (nc *derpWSConn) pong() {
 	w := nc.watch
 	w.mu.Lock()
-	// Once saturated we have lost alignment. Freeze credit until resync.
+	// A lost text pong leaves later replies one mark behind. Saturation
+	// freezes credit for the life of the connection. Once the uncredited
+	// backlog exceeds the probe limit, only the 90-second fallback remains.
 	if n := len(w.marks); n > 0 && n < maxMarks {
 		w.acked = w.marks[0]
 		copy(w.marks, w.marks[1:])
@@ -390,31 +388,6 @@ func (nc *derpWSConn) pong() {
 	w.mu.Unlock()
 	if wake {
 		nc.wakeWatch()
-	}
-}
-
-// Text replies have no IDs. A missing reply can leave all later credits
-// one mark behind. Only a matching protocol pong provides an ordered
-// boundary. Retire unmatched marks there without granting byte credit.
-// The sole ping writer waits without holding writeMu.
-func (nc *derpWSConn) resync() {
-	w := nc.watch
-	w.mu.Lock()
-	now := time.Now()
-	need := len(w.marks) > 0 && now.Before(w.activeUntil) && now.Sub(w.since) >= DefaultWSKeepaliveTimeout
-	if need {
-		w.since = now
-	}
-	w.mu.Unlock()
-	if !need {
-		return
-	}
-	ctx, cancel := context.WithTimeout(nc.ctx, activeInterval)
-	defer cancel()
-	if nc.c.Ping(ctx) == nil {
-		w.mu.Lock()
-		w.marks = w.marks[:0]
-		w.mu.Unlock()
 	}
 }
 
@@ -478,7 +451,6 @@ func (nc *derpWSConn) keepaliveLoop(ping <-chan struct{}) {
 		case <-nc.ctx.Done():
 			return
 		case <-ping:
-			nc.resync()
 			nc.writeMu.Lock()
 			writeCtx, cancel := context.WithTimeout(nc.ctx, DefaultWSKeepaliveTimeout)
 			early := nc.watch.markPing()

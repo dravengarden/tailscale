@@ -264,7 +264,46 @@ func TestRelayPongOrder(t *testing.T) {
 			sendPayload(t, c, []byte("x"))
 			time.Sleep(9 * time.Second)
 		}
-		expect(310, 0)
+		expect(309, 1)
 		checkLink(t, c, true)
+	})
+}
+
+// A lost text pong must not introduce a shorter write timeout on later pings.
+func TestRelayStalledWriteAfterLostPong(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, s := pressureSocket(t, nil)
+		start := time.Now()
+		closed := make(chan time.Duration, 1)
+		go func() {
+			io.Copy(io.Discard, c)
+			closed <- time.Since(start)
+		}()
+		c.NoteRelayPacket([]byte("payload"))
+		for i := 1; i <= 12; i++ {
+			typ, data, err := s.Read(t.Context())
+			if err != nil || typ != websocket.MessageText || string(data) != "ping" {
+				t.Fatalf("ping %d: %v %q %v", i, typ, data, err)
+			}
+			if i == 1 {
+				continue
+			}
+			c.NoteRelayPacket([]byte("payload"))
+			if err := s.Write(t.Context(), websocket.MessageText, []byte("pong")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Stop draining the unbuffered pipe from t=103 through t=113.
+		time.Sleep(time.Until(start.Add(103 * time.Second)))
+		select {
+		case elapsed := <-closed:
+			t.Fatalf("socket closed during write stall at %v", elapsed)
+		case <-time.After(10 * time.Second):
+		}
+		answers := servePings(t.Context(), s, time.Minute)
+		checkLink(t, c, true)
+		if answers.Load() == 0 {
+			t.Fatal("no ping delivered after write stall")
+		}
 	})
 }
