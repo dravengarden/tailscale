@@ -5,25 +5,35 @@
 package controlws
 
 import (
+	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tsconst"
 )
 
 func TestRuntimeConfirmation(t *testing.T) {
-	for _, scenario := range []string{"offline", "manual", "pressure", "renew", "refusals", "drop", "endpoints", "burst", "lost_echo", "replace", "rate", "reject", "reconnect", "close", "normal", "violation", "silent"} {
+	for _, scenario := range []string{"offline", "manual", "late_echo", "second_silence", "pressure", "renew", "refusals", "drop", "endpoints", "burst", "lost_echo", "replace", "rate", "reject", "reconnect", "close", "normal", "violation", "silent"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			f := newCacheFixture(t)
 			c := f.client(t)
+			var elapsed atomic.Int64
 			if scenario == "offline" {
-				c = recoveryClient(t, f, RecoveryConfig{HawkID: "peer"})
+				c = recoveryClient(t, f, RecoveryConfig{HawkID: "peer", Port: 8723, DialContext: func(context.Context, netip.AddrPort) (net.Conn, error) {
+					t.Error("unexpected recovery poll")
+					return nil, net.ErrClosed
+				}})
+				c.delivery.now = func() time.Time { return time.Now().Add(time.Duration(elapsed.Load())) }
+				attachHealth(t, c).SetIPNState("Running", true)
 				c.awaitingSnapshot = true
 			}
 			connections := make(chan *websocket.Conn, 8)
@@ -107,9 +117,45 @@ func TestRuntimeConfirmation(t *testing.T) {
 				}
 			}
 			switch scenario {
-			case "offline", "manual":
+			case "second_silence":
+				// Advance the retry clock past a first outage and a successful
+				// reconnect, with the previous hourly cooldown still active.
+				send(first, first.msg)
+				barrier(first.ws)
+				c.SetNetInfo(&tailcfg.NetInfo{PreferredDERP: 2})
+				second := next(time.Second)
+				p := &c.publication
+				p.mu.Lock()
+				p.reconnectAfter = time.Now().Add(time.Hour)
+				p.mu.Unlock()
+				for i := 1; i <= 4; i++ {
+					p.mu.Lock()
+					if i == 4 {
+						p.reconnectAfter = time.Now().Add(-time.Second)
+						p.sent = [5]time.Time{}
+					}
+					p.schedule(time.Now())
+					p.mu.Unlock()
+					if same := next(3*time.Second).ws == second.ws; same != (i < 4) {
+						t.Fatalf("retry %d: same socket=%v", i, same)
+					}
+				}
+				return
+			case "offline", "manual", "late_echo":
 				send(first, map[string]any{"type": "runtime_refused", "code": "key_change_not_saved", "retry_after_secs": 3600})
 				barrier(first.ws)
+				if scenario == "late_echo" {
+					c.SetNetInfo(&tailcfg.NetInfo{PreferredDERP: 2})
+					if err := c.SendRuntimeUpdateNow(t.Context()); err != ErrRuntimeDeferred {
+						t.Fatal("refusal did not defer replacement")
+					}
+					send(first, first.msg)
+					barrier(first.ws)
+					if next(time.Second).msg.Runtime.HomeDERP != 2 {
+						t.Fatal("did not release replacement")
+					}
+					return
+				}
 				if scenario == "manual" {
 					if err := c.SendRuntimeUpdateNow(t.Context()); err != ErrRuntimeDeferred {
 						t.Fatal("deferred publication reported success")
@@ -137,7 +183,24 @@ func TestRuntimeConfirmation(t *testing.T) {
 				c.mu.Lock()
 				peer, waiting := c.verifiedPeers["peer"], c.awaitingSnapshot
 				c.mu.Unlock()
-				if peer == nil || waiting || c.Connected() {
+				tracker := c.opts.HealthTracker
+				watchdog := NewMigrationWatchdog(ModeCFCanaryGuarded, DefaultWatchdogConfig(), nil)
+				for range 12 {
+					elapsed.Add(int64(recoveryPeriod))
+					barrier(ws)
+					if err := c.recoveryStep(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					if rollback, _ := watchdog.Observe(HealthSample{At: c.now(), ControlConnected: c.Connected(), DerpProbeOK: true, LkgStatus: LkgActive}); rollback {
+						t.Error("healthy control triggered rollback")
+					}
+				}
+				for code := range tracker.CurrentState().Warnings {
+					if code == tsconst.HealthWarnableMapResponseTimeout || code == tsconst.HealthWarnableNotInMapPoll {
+						t.Fatalf("unexpected warning %s", code)
+					}
+				}
+				if peer == nil || waiting || !c.RuntimePublicationPending() || !c.Connected() || !tracker.GetInPollNetMap() {
 					t.Fatalf("peer present=%t awaiting snapshot=%t connected=%t", peer != nil, waiting, c.Connected())
 				}
 				quiet(100 * time.Millisecond)
@@ -193,10 +256,7 @@ func TestRuntimeConfirmation(t *testing.T) {
 				}
 				send(current, current.msg)
 				barrier(current.ws)
-				c.publication.mu.Lock()
-				pending := c.publication.pending
-				c.publication.mu.Unlock()
-				if pending != nil {
+				if c.RuntimePublicationPending() {
 					t.Fatal("exact echo did not finish renewal")
 				}
 				return

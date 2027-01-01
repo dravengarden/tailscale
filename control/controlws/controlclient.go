@@ -138,7 +138,6 @@ type ControlClient struct {
 	lkgFailedClosed    bool
 	healthConnected    bool
 	sessionReady       bool
-	sessionPublished   bool // first runtime written on activeConn
 	sessionBelowFloor  bool // Worker projection refused; scoped to activeConn
 	awaitingSnapshot   bool // survives reconnect until the new initial list is processed
 	activeConn         *websocket.Conn
@@ -410,9 +409,16 @@ func (c *ControlClient) SetDiscoPublicKey(dk key.DiscoPublic) {
 
 func (c *ControlClient) SetIPForwardingBroken(_ bool) {}
 
-// Connected reports whether the control-plane WebSocket is currently live,
-// has published this session's initial runtime_update, and has committed a
-// verified NetworkMap without being revoked, fail-closed, or closed.
+// RuntimePublicationPending reports a deferred write or a runtime still
+// awaiting its exact echo. Neither prevents receiving network updates.
+func (c *ControlClient) RuntimePublicationPending() bool {
+	p := &c.publication
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.deferred || p.pending != nil
+}
+
+// Connected reports whether this session can receive a verified network map.
 func (c *ControlClient) Connected() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -430,7 +436,7 @@ func (c *ControlClient) syncHealthLocked(pong bool) {
 }
 
 func (c *ControlClient) connectedLocked() bool {
-	return !c.paused && c.activeConn != nil && c.sessionReady && c.sessionPublished && !c.awaitingSnapshot && !c.revoked && !c.closed && !c.lkgFailedClosed && c.lastNetMap != nil
+	return !c.paused && c.activeConn != nil && c.sessionReady && !c.awaitingSnapshot && !c.revoked && !c.closed && !c.lkgFailedClosed && c.lastNetMap != nil
 }
 
 // LastNetMap returns the most recently verified and built `*netmap.NetworkMap`.
@@ -690,7 +696,6 @@ func (c *ControlClient) runOneSession() (bool, error) {
 		return false, nil
 	}
 	c.activeConn = conn
-	c.sessionPublished = false
 	c.sessionReady = false
 	c.sessionBelowFloor = false
 	c.syncHealthLocked(false)
@@ -722,6 +727,7 @@ func (c *ControlClient) runOneSession() (bool, error) {
 	c.publication.mu.Lock()
 	c.publication.timer = retry
 	c.publication.pending = nil
+	c.publication.weak = false
 	c.publication.deferred = false
 	c.publication.mu.Unlock()
 	defer func() {
@@ -732,7 +738,6 @@ func (c *ControlClient) runOneSession() (bool, error) {
 	}()
 
 	// A deferred publication must not block incoming projections or peers.
-	// sessionReady gates reads; sessionPublished separately gates health.
 	if err := c.sendRuntimeUpdate(sessCtx, conn, true); err != nil {
 		return false, fmt.Errorf("initial runtime_update: %w", err)
 	}
@@ -1080,10 +1085,6 @@ func (c *ControlClient) publishLocked(ctx context.Context, conn *websocket.Conn,
 	}
 	c.mu.Lock()
 	p.published(rt, time.Now())
-	if c.activeConn == conn && !c.sessionPublished {
-		c.sessionPublished = true
-		c.syncHealthLocked(false)
-	}
 	c.lastPublished = publishedRuntimeSnapshot{
 		valid:     true,
 		nodePub:   nodePub,

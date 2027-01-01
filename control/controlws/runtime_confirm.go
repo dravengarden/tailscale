@@ -97,8 +97,13 @@ func (p *runtimePublication) observe(rt *NodeRuntime) {
 		return
 	}
 	p.pending = nil
+	p.weak = false
 	p.attempts = 0
-	if !p.deferred {
+	p.refused = time.Time{}
+	if p.deferred {
+		// Release a queued replacement, still respecting the send window.
+		p.schedule(p.allowed())
+	} else {
 		p.timer.Stop()
 	}
 }
@@ -119,7 +124,7 @@ func (c *ControlClient) retryRuntime(ctx context.Context, conn *websocket.Conn) 
 		if !p.reserveRetry(now) {
 			return nil
 		}
-		if p.attempts == 3 && p.refused.IsZero() && !now.Before(p.reconnectAfter) {
+		if p.attempts >= 3 && p.refused.IsZero() && !now.Before(p.reconnectAfter) {
 			p.reconnectAfter = now.Add(time.Hour)
 			return errors.New("controlws: missing runtime echo")
 		}
