@@ -44,10 +44,12 @@ func (p *relayUpgrade) RoundTrip(r *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-// Writes finish when queued locally. The wire drains at 1 Mbit/s, so a
+// Writes finish when queued locally. At 1 Mbit/s a
 // 4 MiB upload holds a subsequent ping for over 33 seconds.
 type bufferedUplink struct {
 	net.Conn
+	rate  int // bytes per second
+	stall func() time.Duration
 	queue chan []byte
 	done  chan struct{}
 }
@@ -67,7 +69,15 @@ func (u *bufferedUplink) drain() {
 		case <-u.done:
 			return
 		case b := <-u.queue:
-			time.Sleep(time.Duration(len(b)) * 8 * time.Microsecond)
+			delay := time.Duration(len(b)) * time.Second / time.Duration(u.rate)
+			if u.stall != nil {
+				delay += u.stall()
+			}
+			select {
+			case <-u.done:
+				return
+			case <-time.After(delay):
+			}
 			if _, err := u.Conn.Write(b); err != nil {
 				return
 			}
@@ -95,13 +105,14 @@ func pressureSocket(t *testing.T, wrap func(net.Conn) net.Conn) (*derpWSConn, *w
 	if wrap != nil {
 		b = wrap(b)
 	}
+	watch := new(relayWatch)
 	p := &relayUpgrade{ResponseRecorder: httptest.NewRecorder(), server: a, client: b}
-	ws, _, err := websocket.Dial(t.Context(), "ws://relay.test/", &websocket.DialOptions{HTTPClient: &http.Client{Transport: p}})
+	ws, _, err := websocket.Dial(t.Context(), "ws://relay.test/", &websocket.DialOptions{HTTPClient: &http.Client{Transport: relayTransport{p, watch}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	p.ws.SetReadLimit(128 << 10)
-	c := new(RelayQuota).newDerpWSConn(ws, 1, "pipe", DefaultWSKeepaliveInterval, DefaultWSKeepaliveTimeout)
+	c := new(RelayQuota).newDerpWSConn(ws, 1, "pipe", DefaultWSKeepaliveInterval, DefaultWSKeepaliveTimeout, watch)
 	t.Cleanup(func() { p.ws.CloseNow(); c.Close() })
 	synctest.Wait()
 	return c, p.ws
@@ -136,19 +147,19 @@ func checkLink(t *testing.T, c *derpWSConn, up bool) {
 }
 
 func TestRelayBufferedUpload(t *testing.T) {
-	for _, mode := range []string{"live", "dead"} {
+	for _, mode := range []string{"live", "live-with-inbound", "dead"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				done := make(chan struct{})
 				defer close(done)
 				c, s := pressureSocket(t, func(b net.Conn) net.Conn {
-					u := &bufferedUplink{b, make(chan []byte, 4096), done}
+					u := &bufferedUplink{Conn: b, rate: 125000, queue: make(chan []byte, 4096), done: done}
 					go u.drain()
 					return u
 				})
 				go io.Copy(io.Discard, c)
 				var replyFor time.Duration
-				if mode == "live" {
+				if mode != "dead" {
 					replyFor = 40 * time.Second
 				}
 				answered := servePings(t.Context(), s, replyFor)
@@ -156,6 +167,12 @@ func TestRelayBufferedUpload(t *testing.T) {
 				for range 64 {
 					c.NoteRelayPacket(payload)
 					if _, err := c.Write(payload); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if mode == "live-with-inbound" {
+					time.Sleep(100 * time.Millisecond)
+					if err := s.Write(t.Context(), websocket.MessageBinary, []byte("unrelated")); err != nil {
 						t.Fatal(err)
 					}
 				}

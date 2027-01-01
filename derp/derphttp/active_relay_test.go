@@ -22,7 +22,7 @@ import (
 // scheduler sleeps are needed to drive a full idle timeout.
 func watchRelay(ctx context.Context, q *RelayQuota, id int) (*derpWSConn, <-chan struct{}, <-chan bool) {
 	ctx, cancel := context.WithCancel(ctx)
-	c := &derpWSConn{ctx: ctx, cancel: cancel, regionID: id, quota: q, activated: make(chan struct{}, 1)}
+	c := &derpWSConn{watch: new(relayWatch), ctx: ctx, cancel: cancel, regionID: id, quota: q, activated: make(chan struct{}, 1)}
 	c.watch.endRead(true)
 	c.watch.startRead()
 	pings := make(chan struct{}, 32)
