@@ -23,10 +23,23 @@ import (
 func watchRelay(ctx context.Context, q *RelayQuota, id int) (*derpWSConn, <-chan struct{}, <-chan bool) {
 	ctx, cancel := context.WithCancel(ctx)
 	c := &derpWSConn{ctx: ctx, cancel: cancel, regionID: id, quota: q, activated: make(chan struct{}, 1)}
-	c.watch.received()
+	c.watch.endRead(true)
+	c.watch.startRead()
 	pings := make(chan struct{}, 32)
 	done := make(chan bool, 1)
-	go func() { done <- c.timedOut(DefaultWSKeepaliveInterval, DefaultWSKeepaliveTimeout, pings) }()
+	requests := make(chan struct{}, 1)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-requests:
+				c.watch.wrotePing(time.Now())
+				pings <- struct{}{}
+			}
+		}
+	}()
+	go func() { done <- c.timedOut(DefaultWSKeepaliveInterval, DefaultWSKeepaliveTimeout, requests) }()
 	synctest.Wait()
 	return c, pings, done
 }
@@ -62,7 +75,7 @@ func TestActiveRelaySilent(t *testing.T) {
 		if len(ad)+len(bd) != 0 {
 			t.Fatal("early timeout")
 		}
-		time.Sleep(time.Second)
+		time.Sleep(time.Second + readerGrace)
 		synctest.Wait()
 		if len(ad) != 1 || len(bd) != 1 || !<-ad || !<-bd {
 			t.Fatal("expected independent timeouts")
@@ -116,7 +129,8 @@ func TestRelayIdleAndWake(t *testing.T) {
 				t.Fatal("missing active ping")
 			}
 			<-pings
-			c.watch.received()
+			c.watch.endRead(true)
+			c.watch.startRead()
 		}
 		time.Sleep(44 * time.Second)
 		synctest.Wait()
@@ -161,11 +175,12 @@ func TestActiveRelaySlow(t *testing.T) {
 			if i%20 == 9 {
 				delay += 3 * time.Second
 			}
-			time.AfterFunc(delay, c.watch.received)
+			time.AfterFunc(delay, func() { c.watch.endRead(true); c.watch.startRead() })
 		}
 		// A stream of binary frames alone must also satisfy the watchdog.
 		for range 120 {
-			c.watch.received()
+			c.watch.endRead(true)
+			c.watch.startRead()
 			c.NoteRelayPacket([]byte("payload"))
 			time.Sleep(time.Second)
 		}

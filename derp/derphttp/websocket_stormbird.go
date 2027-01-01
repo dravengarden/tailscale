@@ -279,11 +279,19 @@ const (
 	// can elicit a pong before this deadline, but cannot extend it.
 	activeTimeout = 15 * time.Second
 	activeWindow  = time.Minute
+
+	// At 128 kbit/s this much queued payload takes about four seconds
+	// to drain, leaving ten seconds for a stall and a sub-second RTT.
+	maxProbeBacklog = 64 << 10
+	readerGrace     = 200 * time.Millisecond
 )
 
 type relayWatch struct {
 	mu                    sync.Mutex
 	activeUntil, lastRead time.Time
+	reading               bool      // inside websocket.Reader, not handing data to the consumer
+	written               int       // binary bytes since the last inbound frame, saturated
+	pending               time.Time // first unanswered ping written while reading
 }
 
 // NoteRelayPacket observes peer payloads in either direction. DERP maintenance
@@ -314,10 +322,42 @@ func (nc *derpWSConn) NoteRelayPacket(p []byte) {
 	}
 }
 
-func (w *relayWatch) received() {
+func (w *relayWatch) startRead() {
 	w.mu.Lock()
-	w.lastRead = time.Now()
+	w.reading = true
 	w.mu.Unlock()
+}
+
+func (w *relayWatch) endRead(ok bool) {
+	w.mu.Lock()
+	if ok {
+		w.lastRead = time.Now()
+		w.written = 0
+	}
+	w.reading = false
+	w.pending = time.Time{}
+	w.mu.Unlock()
+}
+
+func (w *relayWatch) wrotePayload(n int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.written = min(w.written+n, maxProbeBacklog+1)
+	if w.written > maxProbeBacklog {
+		// A successful write does not mean the uplink has drained.
+		w.pending = time.Time{}
+	}
+}
+
+func (w *relayWatch) wrotePing(start time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	now := time.Now()
+	// The reply may already have arrived while Write was returning.
+	if w.reading && w.pending.IsZero() && w.written <= maxProbeBacklog &&
+		w.lastRead.Before(start) && now.Before(w.activeUntil) {
+		w.pending = now
+	}
 }
 
 // Share the fast-close limit across replacement clients. Never alter quota
@@ -343,7 +383,11 @@ func (nc *derpWSConn) keepaliveLoop(ping <-chan struct{}) {
 		case <-ping:
 			nc.writeMu.Lock()
 			writeCtx, cancel := context.WithTimeout(nc.ctx, DefaultWSKeepaliveTimeout)
+			start := time.Now()
 			err := nc.c.Write(writeCtx, websocket.MessageText, []byte("ping"))
+			if err == nil {
+				nc.watch.wrotePing(start)
+			}
 			cancel()
 			nc.writeMu.Unlock()
 			if err != nil {
@@ -357,7 +401,6 @@ func (nc *derpWSConn) keepaliveLoop(ping <-chan struct{}) {
 // Run independently of writeMu. A wedged writer must not stall detection.
 func (nc *derpWSConn) timedOut(interval, timeout time.Duration, ping chan<- struct{}) bool {
 	lastPing := time.Now()
-	var pending time.Time
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
 	for {
@@ -370,16 +413,22 @@ func (nc *derpWSConn) timedOut(interval, timeout time.Duration, ping chan<- stru
 		nc.watch.mu.Lock()
 		now := time.Now()
 		active := now.Before(nc.watch.activeUntil)
-		read := nc.watch.lastRead
+		read, pending := nc.watch.lastRead, nc.watch.pending
 		nc.watch.mu.Unlock()
-		if !read.Before(pending) {
-			pending = time.Time{}
-		}
 		if timeout > 0 && now.Sub(read) >= timeout {
 			return true
 		}
-		if !pending.IsZero() && now.Sub(pending) >= activeTimeout {
-			if nc.quota.allowEarlyClose(nc.regionID, now) {
+		if timeout > 0 && !pending.IsZero() && now.Sub(pending) >= activeTimeout {
+			// On resume the timer can run before a reader with a buffered pong.
+			// Give that reader a scheduling turn and revalidate the same probe.
+			time.Sleep(readerGrace)
+			nc.watch.mu.Lock()
+			expired := nc.watch.pending == pending
+			if expired {
+				nc.watch.pending = time.Time{}
+			}
+			nc.watch.mu.Unlock()
+			if expired && nc.ctx.Err() == nil && nc.quota.allowEarlyClose(nc.regionID, time.Now()) {
 				return true
 			}
 			pending = time.Time{}
@@ -394,9 +443,6 @@ func (nc *derpWSConn) timedOut(interval, timeout time.Duration, ping chan<- stru
 			default:
 			}
 			lastPing = now
-			if active && timeout > 0 && pending.IsZero() {
-				pending = now
-			}
 		}
 		wait := period - now.Sub(lastPing)
 		if timeout > 0 {
@@ -436,7 +482,9 @@ func (nc *derpWSConn) Read(p []byte) (int, error) {
 	for {
 		if nc.reader == nil {
 			rctx, cancel := nc.contextWithDeadline(nc.readDeadline.Load())
+			nc.watch.startRead()
 			typ, r, err := nc.c.Reader(rctx)
+			nc.watch.endRead(err == nil)
 			if err != nil {
 				cancel()
 				nc.maybeNotifyQuotaShed(err)
@@ -447,7 +495,6 @@ func (nc *derpWSConn) Read(p []byte) (int, error) {
 				}
 				return 0, err
 			}
-			nc.watch.received()
 			if typ == websocket.MessageText {
 				// Consume bounded zero-wake Edge TEXT keepalive replies ("pong").
 				var buf [64]byte
@@ -505,6 +552,9 @@ func (nc *derpWSConn) Write(p []byte) (int, error) {
 
 	nc.writeMu.Lock()
 	err := nc.c.Write(wctx, websocket.MessageBinary, p)
+	if err == nil {
+		nc.watch.wrotePayload(len(p))
+	}
 	nc.writeMu.Unlock()
 	if err != nil {
 		nc.maybeNotifyQuotaShed(err)
