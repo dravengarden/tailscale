@@ -26,10 +26,11 @@ type quotaDeadline struct {
 // RelayQuota shares WebSocket retry deadlines across replacement clients
 // of one engine. Its zero value is ready for use.
 type RelayQuota struct {
-	mu      sync.Mutex
-	regions map[int]quotaDeadline
-	changed chan struct{}
-	wallNow func() time.Time // optional wall clock for suspend tests
+	mu             sync.Mutex
+	regions        map[int]quotaDeadline
+	lastEarlyClose map[int]time.Time
+	changed        chan struct{}
+	wallNow        func() time.Time // optional wall clock for suspend tests
 }
 
 // Reset shortens server delays after a network or relay map change. Even

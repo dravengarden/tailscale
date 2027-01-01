@@ -233,6 +233,14 @@ func (c *Client) ServerPublicKey() key.NodePublic { return c.serverKey }
 // It is an error if the packet is larger than 64KB.
 func (c *Client) Send(dstKey key.NodePublic, pkt []byte) error { return c.send(dstKey, pkt) }
 
+// Pass complete packets to transports that track activity. A buffered write
+// may split a packet, and a transport read may carry only a frame header.
+func (c *Client) notePacket(pkt []byte) {
+	if n, ok := c.nc.(interface{ NoteRelayPacket([]byte) }); ok {
+		n.NoteRelayPacket(pkt)
+	}
+}
+
 func (c *Client) send(dstKey key.NodePublic, pkt []byte) (ret error) {
 	defer func() {
 		if ret != nil {
@@ -252,6 +260,7 @@ func (c *Client) send(dstKey key.NodePublic, pkt []byte) (ret error) {
 			return nil // drop
 		}
 	}
+	c.notePacket(pkt)
 	if err := WriteFrameHeader(c.bw, FrameSendPacket, uint32(key.NodePublicRawLen+len(pkt))); err != nil {
 		return err
 	}
@@ -625,6 +634,7 @@ func (c *Client) recvTimeout(timeout time.Duration) (m ReceivedMessage, err erro
 			}
 			rp.Source = key.NodePublicFromRaw32(mem.B(b[:KeyLen]))
 			rp.Data = b[KeyLen:n]
+			c.notePacket(rp.Data)
 			return rp, nil
 
 		case FramePing:

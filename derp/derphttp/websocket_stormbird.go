@@ -8,6 +8,7 @@ package derphttp
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/sagernet/tailscale/disco"
 	"github.com/sagernet/tailscale/feature"
 	"github.com/sagernet/tailscale/tailcfg"
 )
@@ -235,7 +237,8 @@ type derpWSConn struct {
 
 	readDeadline  atomic.Int64 // unix nanos; 0 = none
 	writeDeadline atomic.Int64 // unix nanos; 0 = none
-	pongCh        chan struct{}
+	watch         relayWatch
+	activated     chan struct{}
 	shedNotified  atomic.Bool
 	closed        atomic.Bool
 }
@@ -248,36 +251,101 @@ func (a wsNetAddr) String() string  { return string(a) }
 func (q *RelayQuota) newDerpWSConn(c *websocket.Conn, regionID int, remote string, keepalive, timeout time.Duration) *derpWSConn {
 	ctx, cancel := context.WithCancel(context.Background())
 	nc := &derpWSConn{
-		quota:    q,
-		c:        c,
-		regionID: regionID,
-		remote:   wsNetAddr(remote),
-		ctx:      ctx,
-		cancel:   cancel,
-		pongCh:   make(chan struct{}, 1),
+		quota:     q,
+		c:         c,
+		regionID:  regionID,
+		remote:    wsNetAddr(remote),
+		ctx:       ctx,
+		cancel:    cancel,
+		activated: make(chan struct{}, 1),
 	}
 	if keepalive > 0 {
-		go nc.keepaliveLoop(keepalive)
-		if timeout > 0 {
-			go nc.livenessLoop(timeout)
-		}
+		nc.watch.lastRead = time.Now()
+		ping := make(chan struct{}, 1)
+		go nc.keepaliveLoop(ping)
+		go func() {
+			if nc.timedOut(keepalive, timeout, ping) {
+				nc.cancel()
+				nc.c.CloseNow()
+			}
+		}()
 	}
 	return nc
 }
 
-func (nc *derpWSConn) keepaliveLoop(interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+const (
+	activeInterval = 8 * time.Second
+	// Leave room for a ten-second stall and one lost reply. The next ping
+	// can elicit a pong before this deadline, but cannot extend it.
+	activeTimeout = 15 * time.Second
+	activeWindow  = time.Minute
+)
+
+type relayWatch struct {
+	mu                    sync.Mutex
+	activeUntil, lastRead time.Time
+}
+
+// NoteRelayPacket observes peer payloads in either direction. DERP maintenance
+// never reaches this hook. Exclude discovery, WireGuard handshakes and empty
+// transport packets so background probing cannot keep a phone active.
+func (nc *derpWSConn) NoteRelayPacket(p []byte) {
+	if disco.LooksLikeDiscoWrapper(p) || len(p) == 0 {
+		return
+	}
+	if len(p) >= 4 {
+		typ := binary.LittleEndian.Uint32(p)
+		switch {
+		case typ == 1 && len(p) == 148, typ == 2 && len(p) == 92, typ == 3 && len(p) == 64, typ == 4 && len(p) == 32:
+			return
+		}
+	}
+	w := &nc.watch
+	w.mu.Lock()
+	now := time.Now()
+	wake := !now.Before(w.activeUntil)
+	w.activeUntil = now.Add(activeWindow)
+	w.mu.Unlock()
+	if wake {
+		select {
+		case nc.activated <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (w *relayWatch) received() {
+	w.mu.Lock()
+	w.lastRead = time.Now()
+	w.mu.Unlock()
+}
+
+// Share the fast-close limit across replacement clients. Never alter quota
+// deadlines or make an otherwise blocked upgrade eligible.
+func (q *RelayQuota) allowEarlyClose(region int, now time.Time) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if now.Sub(q.lastEarlyClose[region]) < time.Minute {
+		return false
+	}
+	if q.lastEarlyClose == nil {
+		q.lastEarlyClose = make(map[int]time.Time)
+	}
+	q.lastEarlyClose[region] = now
+	return true
+}
+
+func (nc *derpWSConn) keepaliveLoop(ping <-chan struct{}) {
 	for {
 		select {
 		case <-nc.ctx.Done():
 			return
-		case <-ticker.C:
-			writeCtx, cancel := context.WithTimeout(nc.ctx, 10*time.Second)
+		case <-ping:
 			nc.writeMu.Lock()
+			writeCtx, cancel := context.WithTimeout(nc.ctx, DefaultWSKeepaliveTimeout)
 			err := nc.c.Write(writeCtx, websocket.MessageText, []byte("ping"))
-			nc.writeMu.Unlock()
 			cancel()
+			nc.writeMu.Unlock()
 			if err != nil {
 				nc.maybeNotifyQuotaShed(err)
 				return
@@ -286,28 +354,58 @@ func (nc *derpWSConn) keepaliveLoop(interval time.Duration) {
 	}
 }
 
-// livenessLoop enforces an exact monotonic TEXT "pong" deadline independently
-// of writeMu so a stalled binary Write can never prevent closing a half-open
-// connection.
-func (nc *derpWSConn) livenessLoop(timeout time.Duration) {
-	timer := time.NewTimer(timeout)
+// Run independently of writeMu. A wedged writer must not stall detection.
+func (nc *derpWSConn) timedOut(interval, timeout time.Duration, ping chan<- struct{}) bool {
+	lastPing := time.Now()
+	var pending time.Time
+	timer := time.NewTimer(interval)
 	defer timer.Stop()
 	for {
 		select {
 		case <-nc.ctx.Done():
-			return
-		case <-nc.pongCh:
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			timer.Reset(timeout)
+			return false
+		case <-nc.activated:
 		case <-timer.C:
-			_ = nc.Close()
-			return
 		}
+		nc.watch.mu.Lock()
+		now := time.Now()
+		active := now.Before(nc.watch.activeUntil)
+		read := nc.watch.lastRead
+		nc.watch.mu.Unlock()
+		if !read.Before(pending) {
+			pending = time.Time{}
+		}
+		if timeout > 0 && now.Sub(read) >= timeout {
+			return true
+		}
+		if !pending.IsZero() && now.Sub(pending) >= activeTimeout {
+			if nc.quota.allowEarlyClose(nc.regionID, now) {
+				return true
+			}
+			pending = time.Time{}
+		}
+		period := interval
+		if active || !pending.IsZero() {
+			period = min(period, activeInterval)
+		}
+		if now.Sub(lastPing) >= period {
+			select {
+			case ping <- struct{}{}:
+			default:
+			}
+			lastPing = now
+			if active && timeout > 0 && pending.IsZero() {
+				pending = now
+			}
+		}
+		wait := period - now.Sub(lastPing)
+		if timeout > 0 {
+			wait = min(wait, timeout-now.Sub(read))
+			if !pending.IsZero() {
+				wait = min(wait, activeTimeout-now.Sub(pending))
+			}
+		}
+		timer.Reset(wait)
 	}
 }
 
@@ -349,6 +447,7 @@ func (nc *derpWSConn) Read(p []byte) (int, error) {
 				}
 				return 0, err
 			}
+			nc.watch.received()
 			if typ == websocket.MessageText {
 				// Consume bounded zero-wake Edge TEXT keepalive replies ("pong").
 				var buf [64]byte
@@ -356,10 +455,6 @@ func (nc *derpWSConn) Read(p []byte) (int, error) {
 				_, _ = io.Copy(io.Discard, io.LimitReader(r, 1024))
 				cancel()
 				if string(buf[:n]) == "pong" {
-					select {
-					case nc.pongCh <- struct{}{}:
-					default:
-					}
 					if fn, ok := HookWebSocketKeepalivePong.GetOk(); ok && fn != nil {
 						fn(nc.regionID)
 					}
